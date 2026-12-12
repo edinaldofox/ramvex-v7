@@ -1,0 +1,2 @@
+# Decisões e riscos
+Aceito pelo usuário: runtime próprio integralmente Assembly, RAM central, múltiplas GPUs, processamento especulativo, pacotes sequenciais. Propostas de engenharia: NASM/Linux/Vulkan/GGUF, cinco arenas, tamanhos adaptativos, EOML, licença MIT a aprovar. Riscos: CPU compute, PCIe/NUMA compartilhado, baixa aceitação, duplicação por packing, driver e sincronização, segurança do parser GGUF, complexidade de manutenção Assembly. Não há prova de novidade ou superioridade. Revisar decisões após benchmarks.

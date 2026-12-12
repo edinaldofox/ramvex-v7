@@ -1,0 +1,2 @@
+# Hardware e alternativas
+RX6600 em plataforma PCIe 3.0 x8: limite nominal 7,88 GB/s. Xeon atual tem 16 pistas principais; bifurcação x8/x8 depende da placa/BIOS. Switch PEX8747 permite expansão mas não aumenta uplink. EPYC SP3 7002/7003: até 128 pistas PCIe 4.0 e oito canais DDR4; verificar placa. Dual Xeon NUMA exige medir acessos remotos. Memória unificada (Strix Halo, DGX Spark) reduz cópias, mas disputa banda; ARM exigiria port. FPGA com RAM/HBM, PIM, CXL, NVLink e cluster são linhas futuras, não requisitos. Nenhuma compra recomendada antes de medir hardware atual.

@@ -1,0 +1,27 @@
+services:
+  dev:
+    build:
+      context: .
+      target: dev
+    platform: linux/amd64
+    init: true
+    user: "${RAMVEX_UID:-1000}:${RAMVEX_GID:-1000}"
+    working_dir: /workspace
+    environment:
+      BUILD_DIR: /tmp/ramvex-build
+      HOME: /tmp
+    volumes:
+      - .:/workspace
+    command: ["sleep", "infinity"]
+
+  vulkan:
+    extends:
+      service: dev
+    profiles: [vulkan]
+    build:
+      context: .
+      target: vulkan
+    devices:
+      - "${RAMVEX_RENDER_NODE:-/dev/dri/renderD128}:/dev/dri/renderD128"
+    group_add:
+      - "${RAMVEX_RENDER_GID:-992}"

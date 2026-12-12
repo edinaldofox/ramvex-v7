@@ -1,0 +1,5 @@
+# Protocolo experimental
+Hardware inicial informado: Xeon E3-1230 v5, 32 GiB RAM, RX6600 8 GiB, Ubuntu 22.04/RADV. Confirmar topologia com lspci -tv, lspci -vv, lscpu, numactl --hardware. Sem compra obrigatória.
+Comparar RAM sequencial/aleatória, 4KiB/2MiB, arenas vs mmap baseline, pools locais, packing original/reordenado, pacotes 4KiB–16MiB, DMA agrupado, zero-copy, double/triple buffering, CPU/GPU concorrentes, multi-GPU, rollback, Q4 matvec/matmul e reutilização por lote.
+Executar warmup, >=10 repetições, registrar mediana/p95 e dispersão, tamanho/seed, threads/afinidade, clocks, temperatura, versões, commit, modelo/hash/quantização/contexto e comandos. Separar cold load, prefill, decode e throughput multi-request. Medir tráfego por contadores quando disponíveis, senão marcar estimado. Validar outputs contra escalar e llama.cpp (mesmos pesos e parâmetros); greedy e distribuição sampling separadamente. Não declarar speedup sem baseline equivalente.
+Critério: correção obrigatória; otimização só promovida se ganho reproduzível sem regressão relevante de memória/latência. Resultados negativos também registrados.

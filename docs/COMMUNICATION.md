@@ -1,0 +1,8 @@
+# Minimal Transfer Fabric
+Prioridade: manter pesos onde são usados, transferir ativações menores, cache residente, agrupar comandos e sobrepor DMA/cálculo. Descobrir topologia via sysfs PCI e Vulkan; medir links individuais e concorrentes. Não inferir pistas pelo tamanho do slot.
+Vulkan: enumerar physical devices, memory heaps/types, queue families, limites, extensões; HOST_VISIBLE não implica zero-copy eficiente. Mapear persistentemente quando possível, flush/invalidate conforme coerência e nonCoherentAtomSize. Usar buffers staging, vkCmdCopyBuffer com regiões agrupadas, barriers e fences/timeline quando suportado. Scatter-gather físico é responsabilidade do driver/IOMMU. Não programar DMA físico em userspace.
+Double/triple buffering: FREE → FILLING → READY → IN_FLIGHT → COMPLETE → FREE. Reuso somente após evento concluído. Medir sobreposição real; filas distintas podem compartilhar hardware.
+
+O [primeiro caminho Vulkan](../src/compute/gpu/vulkan/README.md) usa dois mapas persistentes e uma faixa por contexto. `vk_transfer_submit` ocupa a faixa e `vk_transfer_collect` confirma a fence e lê a saída antes de liberar o reuso. O chamador detém posse exclusiva do contexto.
+Multi-GPU: começar por camadas residentes, depois dividir linhas de saída de W e concatenar Y; divisão da dimensão de redução exige soma. Transferir ativações, não pesos entre GPUs. P2P opcional, fallback host staging. Multipath com NVLink não se transfere automaticamente a RX6600; switch PLX compartilha uplink.
+Scheduler escolhe CPU local, GPU residente, streaming ou acesso mapeado por custo medido. Recompute apenas tensores derivados; não pesos arbitrários. Agrupar command buffers e evitar waits por operação. Compressão sem perdas experimental, medir razão e custo.
