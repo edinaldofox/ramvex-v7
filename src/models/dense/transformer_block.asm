@@ -7,8 +7,10 @@ default rel
 
 extern arena_checkpoint, arena_alloc, arena_rollback
 extern kv_cache_checkpoint, kv_cache_append, kv_cache_commit, kv_cache_rollback
-extern matvec_f32_scalar, attention_f32_scalar_draft
+extern matvec_f32_scalar, attention_f32_scalar_draft, exp_nonpositive
 global transformer_block_f32_scalar:function
+global transformer_block_f32_scalar_draft:function
+global rmsnorm_f32_scalar:function, add_residual_f32_scalar:function, swiglu_f32_scalar:function
 
 struc BlockFrame
  .output: resq 1
@@ -20,7 +22,7 @@ struc BlockFrame
  .hidden: resq 1
  .failure: resq 1
  .mxcsr: resd 1
- .pad: resd 1
+ .draft: resd 1
 endstruc
 
 ; Projeta um vetor temporário usando uma matriz do descritor de pesos.
@@ -39,6 +41,9 @@ endstruc
 section .rodata
 mxcsr_default: dd 0x1f80
 
+align 8
+swiglu_one: dq 1.0
+
 section .text
 
 ; SysV AMD64: rdi = pesos, rsi = cache KV, rdx = arena do bloco,
@@ -48,6 +53,14 @@ section .text
 ; sobrepor a entrada. Os pares anteriores, a saída e os cursores são
 ; preservados em caso de erro. Preserva os registradores não voláteis e MXCSR.
 transformer_block_f32_scalar:
+    xor r10d, r10d
+    jmp block_forward
+
+; Mesmos argumentos. No sucesso deixa um par provisório e entrega a
+; ativação. O chamador fecha a transação do KV após verificar os logits.
+transformer_block_f32_scalar_draft:
+    mov r10d, 1
+block_forward:
     test rdi, rdi
     jz .invalid
     test rsi, rsi
@@ -91,6 +104,7 @@ transformer_block_f32_scalar:
     mov r14, rcx
     mov r15, r8
     mov [rsp + BlockFrame.output], r9
+    mov [rsp + BlockFrame.draft], r10d
 
     mov rbp, [rbx + TransformerBlockF32.width]
     mov r8, [rbx + TransformerBlockF32.hidden_width]
@@ -172,7 +186,7 @@ transformer_block_f32_scalar:
     mov rdx, [rbx + TransformerBlockF32.attention_norm]
     mov rcx, rbp
     mov r8d, [rbx + TransformerBlockF32.epsilon]
-    call rmsnorm
+    call rmsnorm_f32_scalar
     test rax, rax
     jnz .calculation_error
     project query, wq, work, rbp, rbp
@@ -202,7 +216,7 @@ transformer_block_f32_scalar:
     mov rdi, [rsp + BlockFrame.key]
     mov rsi, r15
     mov rdx, rbp
-    call add_residual
+    call add_residual_f32_scalar
     test rax, rax
     jnz .calculation_error
 
@@ -211,7 +225,7 @@ transformer_block_f32_scalar:
     mov rdx, [rbx + TransformerBlockF32.feed_forward_norm]
     mov rcx, rbp
     mov r8d, [rbx + TransformerBlockF32.epsilon]
-    call rmsnorm
+    call rmsnorm_f32_scalar
     test rax, rax
     jnz .calculation_error
     project hidden, w1, work, [rbx + TransformerBlockF32.hidden_width], rbp
@@ -231,16 +245,19 @@ transformer_block_f32_scalar:
     mov rdi, [rsp + BlockFrame.work]
     mov rsi, [rsp + BlockFrame.key]
     mov rdx, rbp
-    call add_residual
+    call add_residual_f32_scalar
     test rax, rax
     jnz .calculation_error
 
     ldmxcsr [rsp + BlockFrame.mxcsr]
+    cmp dword [rsp + BlockFrame.draft], 0
+    jne .publish_activation
     mov rdi, r12
     mov esi, 1
     call kv_cache_commit
     test rax, rax
     jnz .discard_pair
+.publish_activation:
     mov rdi, [rsp + BlockFrame.output]
     mov rsi, [rsp + BlockFrame.work]
     mov rcx, rbp
@@ -285,7 +302,7 @@ transformer_block_f32_scalar:
 
 ; rdi = temporal de saída, rsi = entrada, rdx = escala, rcx = largura,
 ; r8d = epsilon FP32 positivo. rax = 0 ou -errno. Usa o MXCSR do bloco.
-rmsnorm:
+rmsnorm_f32_scalar:
     test rdx, rdx
     jz .invalid
     test dl, 3
@@ -338,7 +355,7 @@ rmsnorm:
 
 ; rdi = temporal de destino, rsi = resíduo, rdx = largura. rax = 0 ou -ERANGE.
 ; Usa o MXCSR do bloco. O temporário só é publicado quando o bloco termina.
-add_residual:
+add_residual_f32_scalar:
     xor ecx, ecx
 .component:
     movss xmm0, [rdi + rcx * 4]
@@ -355,4 +372,42 @@ add_residual:
     ret
 .nonfinite:
     mov rax, -ERANGE
+    ret
+
+; rdi = gate FP32, rsi = up FP32, rdx = largura positiva. Substitui gate por
+; SiLU(gate) * up, usando exp(-|gate|) para evitar overflow em exp.
+swiglu_f32_scalar:
+    sub rsp, 8
+    mov r9, rdx
+    xor r8d, r8d
+.component:
+    cvtss2sd xmm3, [rdi + r8 * 4]
+    movq rax, xmm3
+    bts rax, 63
+    movq xmm0, rax
+    call exp_nonpositive
+    xorpd xmm5, xmm5
+    ucomisd xmm3, xmm5
+    jae .denominator
+    mulsd xmm3, xmm0
+.denominator:
+    addsd xmm0, [swiglu_one]
+    divsd xmm3, xmm0
+    cvtss2sd xmm4, [rsi + r8 * 4]
+    mulsd xmm3, xmm4
+    cvtsd2ss xmm3, xmm3
+    movd eax, xmm3
+    and eax, 0x7f800000
+    cmp eax, 0x7f800000
+    je .nonfinite
+    movss [rdi + r8 * 4], xmm3
+    inc r8
+    cmp r8, r9
+    jb .component
+    xor eax, eax
+    add rsp, 8
+    ret
+.nonfinite:
+    mov rax, -ERANGE
+    add rsp, 8
     ret

@@ -17,6 +17,8 @@ Os descritores exigem alinhamento de oito bytes. Pesos, entrada e saída exigem 
 
 A sequência de cálculo é `n = RMSNorm(x)`, projeções Q/K/V de `n`, atenção causal com o par atual provisório, `r = x + Wo × atenção`, e `y = r + W2 × ReLU(W1 × RMSNorm(r))`. O bloco confirma um par K/V depois que todas as etapas terminam. Em caso de falha, descarta o par provisório e preserva a saída, o prefixo confirmado e o estado anterior das arenas. A atenção normal continua lendo o prefixo confirmado. [Contrato da atenção escalar](../../compute/cpu/scalar/README.md#atenção-causal-escalar-fp32) · [Contrato do cache KV](../../memory/core/README.md#cache-kv-de-cpu)
 
+`transformer_block_f32_scalar_draft` recebe os mesmos argumentos e entrega a ativação com o par K/V ainda provisório. No sucesso, o chamador fecha a transação com commit de um par ou rollback. A sessão incremental usa esse contrato para confirmar o par depois de calcular os logits. [Sessão de inferência](../../inference/README.md#abi)
+
 A arena do bloco precisa de `4 × (3d + h)` bytes livres e a arena dos kernels precisa do maior valor entre `4d`, `4h` e `16 × (d + comprimento_do_prefixo_após_o_append)`. Cada arena pode precisar de até 15 bytes adicionais de preenchimento. O bloco reutiliza os temporários de K e V após anexar o par ao cache e restaura o `MXCSR` do chamador.
 
 O retorno é `0` no sucesso. `-EINVAL` indica argumentos, largura ou epsilon inválidos. `-EOVERFLOW` indica overflow e `-ERANGE` indica valores não finitos durante o cálculo. `-ENOSPC` indica falta de espaço no cache ou em uma arena e `-EBUSY` indica checkpoint ocupado. Outros erros do cache ou dos kernels são propagados.

@@ -28,6 +28,10 @@ assemble default.gguf -DDEFAULT_ALIGNMENT=1
 check default.gguf d
 assemble empty.gguf -DEMPTY=1
 check empty.gguf e
+assemble q8.gguf -DQ8_0=1
+check q8.gguf q
+head -c $((336 + 34 - 1)) "$test_dir/q8.gguf" > "$test_dir/q8-truncated.gguf"
+check q8-truncated.gguf i
 
 size=$(wc -c < "$test_dir/valid.gguf")
 for ((length = 0; length < size; ++length)); do
@@ -39,7 +43,7 @@ for ((length = 0; length < size; ++length)); do
 done
 
 for variant in BAD_MAGIC BAD_COUNT BAD_METADATA_TYPE BAD_ALIGNMENT DUPLICATE_ALIGNMENT BAD_RANK \
-               OUTSIDE_OFFSET OVERLAP UNALIGNED_OFFSET; do
+               OUTSIDE_OFFSET OVERLAP UNALIGNED_OFFSET Q8_BAD_ROW Q8_OVERLAP; do
     assemble "$variant.gguf" "-D$variant=1"
     check "$variant.gguf" i
 done
@@ -47,7 +51,8 @@ for variant in OLD_VERSION BAD_DTYPE DEEP_ARRAY; do
     assemble "$variant.gguf" "-D$variant=1"
     check "$variant.gguf" u
 done
-for variant in ARRAY_OVERFLOW DIM_OVERFLOW BYTE_COUNT_OVERFLOW OFFSET_OVERFLOW; do
+check BAD_DTYPE.gguf p
+for variant in ARRAY_OVERFLOW DIM_OVERFLOW BYTE_COUNT_OVERFLOW OFFSET_OVERFLOW Q8_SIZE_OVERFLOW; do
     assemble "$variant.gguf" "-D$variant=1"
     check "$variant.gguf" o
 done
@@ -57,3 +62,5 @@ check directory i
 mkfifo "$test_dir/pipe"
 check pipe i
 printf 'RAMVEX: testes GGUF passaram (%d truncamentos verificados)\n' "$size"
+printf 'RAMVEX: tamanho, consulta e quatro rejeições de GGUF Q8_0 conferidos\n'
+printf 'RAMVEX: inspeção de metadados confere arquitetura e bloqueia a vista dos pesos\n'

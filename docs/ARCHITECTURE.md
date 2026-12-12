@@ -1,5 +1,5 @@
 # Arquitetura V7
-Status: proposta, sem validação experimental. V1–V5: runtime Assembly, RAM central, especulação, multi-GPU e comunicação mínima. V6: APME. V7: arenas especializadas, layout pré-empacotado, memória transacional.
+A arquitetura V7 parte de um runtime Assembly com RAM central e propõe arenas especializadas, layout pré-empacotado e memória transacional. O [roadmap](ROADMAP.md) registra os caminhos validados.
 
 ```mermaid
 flowchart TD
@@ -20,4 +20,4 @@ flowchart TD
 ```
 12 subsistemas: Core, Memory, CPU, GPU, Communication, Scheduler, Speculative, Verification, Tensor, Model, Inference, Telemetry. Pesos imutáveis em RAM; VRAM mantém subconjuntos residentes e buffers. CPU calcula pesos locais; GPU auxiliar pode prever tokens ou verificar; papéis adaptativos. Não é obrigatório manter duplicata RAM de pesos residentes se política futura permitir, mas V7 conserva fonte canônica.
 Fluxo: detectar hardware → carregar GGUF validado → planejar layout e buffers → prefill → draft → verificar lote → aceitar/rejeitar → atualizar KV → repetir. Fallback convencional obrigatório.
-Escopo inicial: Linux x86-64, NASM, Vulkan, SPIR-V, Transformer denso de família única a selecionar, FP32 de referência, Q4/Q8 depois. MoE, API HTTP, cluster, FPGA, CXL, PIM e ISA nativa GPU são futuros. Não confundir SPIR-V com ISA física.
+O escopo inicial usa Linux x86-64, NASM, Vulkan e SPIR-V. Stories260K completa prompts de texto com o vocabulário SentencePiece e BPE do arquivo original e aceita Q8_0 na projeção de logits. Qwen3 denso gera IDs com as dimensões do GGUF e pode executar projeções Q4_K e Q6_K em AVX2 a partir dos blocos compactados. MoE, API HTTP, cluster, FPGA, CXL, PIM e ISA nativa de GPU estão no roadmap. [Stories260K](../src/models/stories260k/README.md) · [Tokenizer SentencePiece](../src/tokenizer/README.md) · [Qwen3 denso](../src/models/qwen3/README.md)

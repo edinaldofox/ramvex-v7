@@ -1,0 +1,208 @@
+; Uma invocação acumula uma linha para uma posição, na ordem escalar.
+; Entrada F32/F16 por linhas e BF16 por colunas. Os vetores FP32 começam
+; na palavra seguinte à matriz, inclusive quando há um último peso isolado.
+; Vulkan 1.0 e SPIR-V 1.0. Os dois descritores usam buffers de armazenamento.
+               OpCapability Shader
+%glsl          = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %global_id
+               OpEntryPoint GLCompute %f16 "f16" %global_id
+               OpEntryPoint GLCompute %bf16 "bf16" %global_id
+               OpExecutionMode %main LocalSize 64 1 1
+               OpExecutionMode %f16 LocalSize 64 1 1
+               OpExecutionMode %bf16 LocalSize 64 1 1
+               OpDecorate %global_id BuiltIn GlobalInvocationId
+               OpDecorate %elements ArrayStride 4
+               OpDecorate %words ArrayStride 4
+               OpMemberDecorate %storage 0 Offset 0
+               OpMemberDecorate %word_storage 0 Offset 0
+               OpDecorate %storage BufferBlock
+               OpDecorate %word_storage BufferBlock
+               OpDecorate %input DescriptorSet 0
+               OpDecorate %input Binding 0
+               OpDecorate %input NonWritable
+               OpDecorate %output DescriptorSet 0
+               OpDecorate %output Binding 1
+               OpDecorate %output NonReadable
+               OpDecorate %shape Block
+               OpMemberDecorate %shape 0 Offset 0
+               OpMemberDecorate %shape 1 Offset 4
+               OpDecorate %a_f16 NoContraction
+               OpDecorate %fraction NoContraction
+               OpDecorate %scaled NoContraction
+               OpDecorate %product NoContraction
+               OpDecorate %new_sum NoContraction
+
+%void          = OpTypeVoid
+%uint          = OpTypeInt 32 0
+%float         = OpTypeFloat 32
+%bool          = OpTypeBool
+%uvec3         = OpTypeVector %uint 3
+%vec2          = OpTypeVector %float 2
+%false         = OpConstantFalse %bool
+%true          = OpConstantTrue %bool
+%zero          = OpConstant %uint 0
+%one           = OpConstant %uint 1
+%four          = OpConstant %uint 4
+%sixteen       = OpConstant %uint 16
+%f16_exponent  = OpConstant %uint 0x00007c00
+%f16_min_bits  = OpConstant %uint 0x00000400
+%f16_floor_f32 = OpConstant %uint 0x38800000
+%abs_mask      = OpConstant %uint 0x7fffffff
+%fraction_max  = OpConstant %uint 0x007fffff
+%sign_mask     = OpConstant %uint 0x80000000
+%one_bits      = OpConstant %uint 0x3f800000
+%zero_f32      = OpConstant %float 0
+%min_normal    = OpConstant %float 0x1p-126
+%elements      = OpTypeRuntimeArray %float
+%words         = OpTypeRuntimeArray %uint
+%storage       = OpTypeStruct %elements
+%word_storage  = OpTypeStruct %words
+%shape         = OpTypeStruct %uint %uint
+%ptr_id        = OpTypePointer Input %uvec3
+%ptr_storage   = OpTypePointer Uniform %storage
+%ptr_words     = OpTypePointer Uniform %word_storage
+%ptr_element   = OpTypePointer Uniform %float
+%ptr_word      = OpTypePointer Uniform %uint
+%ptr_shape     = OpTypePointer PushConstant %shape
+%ptr_dimension = OpTypePointer PushConstant %uint
+%global_id     = OpVariable %ptr_id Input
+%input         = OpVariable %ptr_words Uniform
+%output        = OpVariable %ptr_storage Uniform
+%dimensions    = OpVariable %ptr_shape PushConstant
+%entry         = OpTypeFunction %void
+%compute_type  = OpTypeFunction %void %bool %bool
+
+%main          = OpFunction %void None %entry
+%main_body     = OpLabel
+%run_main      = OpFunctionCall %void %compute %false %false
+                 OpReturn
+                 OpFunctionEnd
+
+%f16           = OpFunction %void None %entry
+%f16_body      = OpLabel
+%run_f16       = OpFunctionCall %void %compute %true %false
+                 OpReturn
+                 OpFunctionEnd
+
+%bf16          = OpFunction %void None %entry
+%bf16_body     = OpLabel
+%run_bf16      = OpFunctionCall %void %compute %true %true
+                 OpReturn
+                 OpFunctionEnd
+
+%compute       = OpFunction %void Inline %compute_type
+%packed        = OpFunctionParameter %bool
+%is_bf16       = OpFunctionParameter %bool
+%start         = OpLabel
+%invocation    = OpLoad %uvec3 %global_id
+%row           = OpCompositeExtract %uint %invocation 0
+%position      = OpCompositeExtract %uint %invocation 1
+%num_rows      = OpAccessChain %ptr_dimension %dimensions %zero
+%rows          = OpLoad %uint %num_rows
+%valid_row     = OpULessThan %bool %row %rows
+                 OpSelectionMerge %finish None
+                 OpBranchConditional %valid_row %prepare %finish
+
+%prepare       = OpLabel
+%num_cols      = OpAccessChain %ptr_dimension %dimensions %one
+%cols          = OpLoad %uint %num_cols
+%row_start     = OpIMul %uint %row %cols
+%matrix_size   = OpIMul %uint %rows %cols
+%matrix_round  = OpIAdd %uint %matrix_size %one
+%packed_size   = OpShiftRightLogical %uint %matrix_round %one
+%matrix_words  = OpSelect %uint %packed %packed_size %matrix_size
+%vector_offset = OpIMul %uint %position %cols
+%vector_start  = OpIAdd %uint %matrix_words %vector_offset
+                 OpBranch %loop
+
+%loop          = OpLabel
+%col           = OpPhi %uint %zero %prepare %next_col %advance
+%sum           = OpPhi %float %zero_f32 %prepare %new_sum %advance
+%inside        = OpULessThan %bool %col %cols
+                 OpLoopMerge %store %advance None
+                 OpBranchConditional %inside %dot %store
+
+%dot           = OpLabel
+%row_index     = OpIAdd %uint %row_start %col
+%col_start     = OpIMul %uint %col %rows
+%col_index     = OpIAdd %uint %col_start %row
+%matrix_index  = OpSelect %uint %is_bf16 %col_index %row_index
+%vector_index  = OpIAdd %uint %vector_start %col
+%packed_index  = OpShiftRightLogical %uint %matrix_index %one
+%weight_index  = OpSelect %uint %packed %packed_index %matrix_index
+%matrix_value  = OpAccessChain %ptr_word %input %zero %weight_index
+%vector_value  = OpAccessChain %ptr_word %input %zero %vector_index
+%weight_bits   = OpLoad %uint %matrix_value
+%vector_bits   = OpLoad %uint %vector_value
+%half_index    = OpBitwiseAnd %uint %matrix_index %one
+%half_shift    = OpShiftLeftLogical %uint %half_index %four
+%half_bits     = OpShiftRightLogical %uint %weight_bits %half_shift
+%bf16_bits     = OpShiftLeftLogical %uint %half_bits %sixteen
+%bf16_value    = OpBitcast %float %bf16_bits
+; Passe um F16 normal ao UnpackHalf2x16 quando o expoente for zero.
+; Desfaça o viés em FP32, onde a diferença é representável.
+%half_exp      = OpBitwiseAnd %uint %half_bits %f16_exponent
+%add_bias      = OpIEqual %bool %half_exp %zero
+%bias_f16      = OpSelect %uint %add_bias %f16_min_bits %zero
+%normal_half   = OpBitwiseOr %uint %half_bits %bias_f16
+%halves        = OpExtInst %vec2 %glsl UnpackHalf2x16 %normal_half
+%converted     = OpCompositeExtract %float %halves 0
+%bias_f32      = OpSelect %uint %add_bias %f16_floor_f32 %zero
+%half_sign     = OpBitwiseAnd %uint %bf16_bits %sign_mask
+%signed_bias   = OpBitwiseOr %uint %bias_f32 %half_sign
+%bias          = OpBitcast %float %signed_bias
+%a_f16         = OpFSub %float %converted %bias
+%a_f32         = OpBitcast %float %weight_bits
+%vector_f32    = OpBitcast %float %vector_bits
+%a_half        = OpSelect %float %is_bf16 %bf16_value %a_f16
+%a             = OpSelect %float %packed %a_half %a_f32
+; Para a entrada de 16 bits, preserve produtos normais quando um operando
+; é subnormal em FP32. O teste abs(bits) - 1 exclui ambos os zeros.
+%a_abs         = OpBitwiseAnd %uint %bf16_bits %abs_mask
+%x_abs         = OpBitwiseAnd %uint %vector_bits %abs_mask
+%a_nonzero     = OpISub %uint %a_abs %one
+%x_nonzero     = OpISub %uint %x_abs %one
+%a_subnormal   = OpULessThan %bool %a_nonzero %fraction_max
+%x_subnormal   = OpULessThan %bool %x_nonzero %fraction_max
+%scale_a       = OpLogicalAnd %bool %is_bf16 %a_subnormal
+%scale_x       = OpLogicalAnd %bool %packed %x_subnormal
+%needs_scale   = OpLogicalOr %bool %scale_a %scale_x
+                 OpSelectionMerge %multiply None
+                 OpBranchConditional %needs_scale %normalize %multiply
+
+%normalize     = OpLabel
+; Recoloque o expoente com viés 127, subtraia ±1 para isolar a fração
+; e transfira o fator 2^-126 ao outro operando.
+%small_bits    = OpSelect %uint %scale_a %bf16_bits %vector_bits
+%other         = OpSelect %float %scale_a %vector_f32 %a
+%sign_bits     = OpBitwiseAnd %uint %small_bits %sign_mask
+%base_bits     = OpBitwiseOr %uint %sign_bits %one_bits
+%biased_bits   = OpBitwiseOr %uint %small_bits %one_bits
+%base          = OpBitcast %float %base_bits
+%biased        = OpBitcast %float %biased_bits
+%fraction      = OpFSub %float %biased %base
+%scaled        = OpFMul %float %other %min_normal
+                 OpBranch %multiply
+
+%multiply      = OpLabel
+%factor_a      = OpPhi %float %a %dot %fraction %normalize
+%factor_b      = OpPhi %float %vector_f32 %dot %scaled %normalize
+%product       = OpFMul %float %factor_a %factor_b
+%new_sum       = OpFAdd %float %sum %product
+                 OpBranch %advance
+
+%advance       = OpLabel
+%next_col      = OpIAdd %uint %col %one
+                 OpBranch %loop
+
+%store         = OpLabel
+%result_offset = OpIMul %uint %position %rows
+%result_index  = OpIAdd %uint %result_offset %row
+%result        = OpAccessChain %ptr_element %output %zero %result_index
+                 OpStore %result %sum
+                 OpBranch %finish
+
+%finish        = OpLabel
+                 OpReturn
+                 OpFunctionEnd

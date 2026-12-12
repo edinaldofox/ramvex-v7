@@ -1,0 +1,204 @@
+--- a/include/qwen3.inc
++++ b/include/qwen3.inc
+@@ -48,8 +48,12 @@
+  .down: resq 1
+  .gate_up: resq 1
+  .attn_out: resq 1
++ .separate_gate_up: resq 1 ; recebe os dois contextos, os dois destinos e a ativação
+ endstruc
+ 
++QWEN3_GATE_READY equ 1
++QWEN3_UP_READY equ 2
++
+ struc Qwen3Session
+  .model: resq 1
+  .arena: resb Arena_size
+--- a/src/models/qwen3/decode.asm
++++ b/src/models/qwen3/decode.asm
+@@ -50,6 +50,8 @@
+  .rotation: resq 1
+  .position: resq 1
+  .layer_offset: resq 1
++ .ready: resd 1
++ .pad: resd 3
+ endstruc
+ 
+ section .rodata
+@@ -665,18 +667,37 @@
+     residual
+     norm_activation ffn_norm
+     test r15, r15
+-    jz .separate_gate_up
++    jz .serial_gate_up
+     mov rdi, [r15 + Qwen3LayerProjections.gate_up]
+     test rdi, rdi
+-    jz .separate_gate_up
++    jz .try_separate_gate_up
+     mov rsi, [rbx + Qwen3Session.gate]
+     mov rdx, [rbx + Qwen3Session.norm]
+     call [rdi]
+     test rax, rax
+     jz .swiglu
+-.separate_gate_up:
++.serial_gate_up:
+     project_layer gate, gate, norm
+     project_layer up, up, norm
++    jmp .swiglu
++.try_separate_gate_up:
++    mov rax, [r15 + Qwen3LayerProjections.separate_gate_up]
++    test rax, rax
++    jz .serial_gate_up
++    mov rdi, [r15 + Qwen3LayerProjections.gate]
++    mov rsi, [r15 + Qwen3LayerProjections.up]
++    mov rdx, [rbx + Qwen3Session.gate]
++    mov rcx, [rbx + Qwen3Session.up]
++    mov r8, [rbx + Qwen3Session.norm]
++    call rax
++    mov [rsp + FinishLayerFrame.ready], eax
++    test eax, QWEN3_GATE_READY
++    jnz .check_up
++    project rbx + Qwen3Session.gate, gate, norm
++.check_up:
++    test dword [rsp + FinishLayerFrame.ready], QWEN3_UP_READY
++    jnz .swiglu
++    project rbx + Qwen3Session.up, up, norm
+ .swiglu:
+     mov rdi, [rbx + Qwen3Session.gate]
+     mov rsi, [rbx + Qwen3Session.up]
+--- a/src/models/qwen3/vulkan_projection.asm
++++ b/src/models/qwen3/vulkan_projection.asm
+@@ -64,6 +64,7 @@
+     or rcx, [rsi + Qwen3Session.last_layer + Qwen3LayerProjections.down]
+     or rcx, [rsi + Qwen3Session.last_layer + Qwen3LayerProjections.gate_up]
+     or rcx, [rsi + Qwen3Session.last_layer + Qwen3LayerProjections.attn_out]
++    or rcx, [rsi + Qwen3Session.last_layer + Qwen3LayerProjections.separate_gate_up]
+     jnz .busy
+     mov rcx, [rdi + Qwen3Vulkan.output + Qwen3VulkanProjection.project]
+     or rcx, [rdi + Qwen3Vulkan.gate + Qwen3VulkanProjection.project]
+@@ -117,6 +118,12 @@
+ .separate_gate_up:
+     attach_projection gate, r13 + Qwen3Layer.gate, Qwen3Session.last_layer + Qwen3LayerProjections.gate
+     attach_projection up, r13 + Qwen3Layer.up, Qwen3Session.last_layer + Qwen3LayerProjections.up
++    cmp qword [r12 + Qwen3Session.last_layer + Qwen3LayerProjections.gate], 0
++    je .bind_down
++    cmp qword [r12 + Qwen3Session.last_layer + Qwen3LayerProjections.up], 0
++    je .bind_down
++    lea rax, [project_separate_gate_up]
++    mov [r12 + Qwen3Session.last_layer + Qwen3LayerProjections.separate_gate_up], rax
+ .bind_down:
+     attach_projection down, r13 + Qwen3Layer.down, Qwen3Session.last_layer + Qwen3LayerProjections.down
+     lea rax, [r13 + Qwen3Layer.attn_out]
+@@ -257,35 +264,101 @@
+ ; A primeira falha desativa novas submissões deste contexto. Em timeout,
+ ; a faixa em voo continua no contexto até destroy. Retorna 0 ou erro.
+ project_bound:
+-    mov rax, [rdi + Qwen3VulkanProjection.error]
+-    test rax, rax
+-    jnz .disabled
+     push rbx
+     push r12
+     sub rsp, 8
+     mov rbx, rdi
+     mov r12, rsi
+-    lea rdi, [rbx + Qwen3VulkanProjection.matrix]
+     mov rsi, rdx
++    call submit_bound
++    test rax, rax
++    jnz .return
++    mov rsi, r12
++    call collect_bound
++.return:
++    add rsp, 8
++    pop r12
++    pop rbx
++    ret
++
++; rbx = projeção, rsi = ativação ou destino. A primeira falha fica no
++; contexto. Só coleta quando a submissão da projeção foi bem-sucedida.
++submit_bound:
++    mov rax, [rbx + Qwen3VulkanProjection.error]
++    test rax, rax
++    jnz .return
++    sub rsp, 8
++    lea rdi, [rbx + Qwen3VulkanProjection.matrix]
+     call vk_matvec_submit_bound
++    add rsp, 8
++    test rax, rax
++    jnz record_projection_error
++.return:
++    ret
++
++collect_bound:
++    mov rax, [rbx + Qwen3VulkanProjection.error]
+     test rax, rax
+-    jnz .record_error
++    jnz .return
++    sub rsp, 8
+     lea rdi, [rbx + Qwen3VulkanProjection.matrix]
+-    mov rsi, r12
+     mov rdx, [rbx + Qwen3VulkanProjection.output_bytes]
+     mov rcx, QWEN3_VULKAN_WAIT_NS
+     call vk_matvec_collect
++    add rsp, 8
+     test rax, rax
+-    jnz .record_error
++    jnz record_projection_error
+     inc qword [rbx + Qwen3VulkanProjection.completed]
+-    jmp .return
+-.record_error:
+-    mov [rbx + Qwen3VulkanProjection.error], rax
+ .return:
+-    add rsp, 8
++    ret
++
++record_projection_error:
++    mov [rbx + Qwen3VulkanProjection.error], rax
++    ret
++
++; rdi/rsi = contextos de gate e up, rdx/rcx = destinos, r8 = ativação.
++; Submete na fila da sessão e só então coleta as fences separadas. EAX
++; indica quais saídas estão prontas. Uma falha em uma projeção não impede
++; a coleta da outra se o dispositivo continuar válido.
++project_separate_gate_up:
++    push rbx
++    push r12
++    push r13
++    push r14
++    push r15
++    sub rsp, 16
++    mov [rsp], rdi
++    mov [rsp + 8], r8
++    mov rbx, rdi
++    mov r12, rsi
++    mov r13, rdx
++    mov r14, rcx
++
++    mov rsi, r8
++    call submit_bound
++    mov rbx, r12
++    mov rsi, [rsp + 8]
++    call submit_bound
++
++    mov rbx, [rsp]
++    mov rsi, r13
++    call collect_bound
++    xor r15d, r15d
++    test rax, rax
++    sete r15b
++    mov rbx, r12
++    mov rsi, r14
++    call collect_bound
++    xor edx, edx
++    test rax, rax
++    sete dl
++    lea eax, [r15 + rdx * QWEN3_UP_READY]
++    add rsp, 16
++    pop r15
++    pop r14
++    pop r13
+     pop r12
+     pop rbx
+-.disabled:
+     ret
+ 
+ ; rdi = backend exclusivo após destruir a sessão. Aceita backend zerado.

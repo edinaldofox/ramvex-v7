@@ -4,7 +4,7 @@ default rel
 %include "linux.inc"
 %include "vulkan_transfer.inc"
 
-extern vk_transfer_init, vk_transfer_submit, vk_transfer_collect, vk_transfer_destroy
+extern vk_transfer_init, vk_transfer_init_on_device, vk_transfer_submit, vk_transfer_collect, vk_transfer_destroy
 global _start
 
 CAPACITY equ 65539
@@ -72,10 +72,18 @@ observed_timeout: resb 1
 section .text
 _start:
     set_case "argumentos do teste"
+    mov r13d, -1
     cmp qword [rsp], 1
     je .validate
-    check_eq qword [rsp], 2
     mov rax, [rsp + 16]
+    cmp qword [rsp], 2
+    je .one_arg
+    check_eq qword [rsp], 3
+    check_eq word [rax], 't'
+    mov byte [require_timeout], 1
+    mov rax, [rsp + 24]
+    jmp .index
+.one_arg:
     cmp word [rax], 't'
     jne .failure_case
     mov byte [require_timeout], 1
@@ -84,7 +92,8 @@ _start:
     mov r12, -ENODEV
     cmp word [rax], 'n'
     je .expect_init_failure
-    check_eq word [rax], 'm'
+    cmp word [rax], 'm'
+    jne .index
     mov r12, VK_ERROR_OUT_OF_DEVICE_MEMORY
 .expect_init_failure:
     lea rdi, [transfer]
@@ -95,6 +104,23 @@ _start:
     lea rsi, [failure_passed]
     mov edx, failure_passed_len
     jmp success
+
+.index:
+    cmp byte [rax], 0
+    je fail
+    xor r13d, r13d
+.digit:
+    movzx edx, byte [rax]
+    sub edx, '0'
+    cmp edx, 9
+    ja fail
+    imul r13d, r13d, 10
+    add r13d, edx
+    cmp r13d, VKT_MAX_DEVICES
+    jae fail
+    inc rax
+    cmp byte [rax], 0
+    jne .digit
 
 .validate:
     set_case "argumentos e capacidade"
@@ -113,7 +139,14 @@ _start:
     set_case "inicialização Vulkan"
     lea rdi, [transfer]
     mov esi, CAPACITY
+    mov edx, r13d
+    test edx, edx
+    js .default_device
+    call vk_transfer_init_on_device
+    jmp .initialized
+.default_device:
     call vk_transfer_init
+.initialized:
     check_eq rax, VK_SUCCESS
     lea rdi, [transfer]
     mov esi, CAPACITY

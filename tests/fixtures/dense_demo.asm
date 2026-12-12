@@ -76,6 +76,9 @@ tensor_data:
 output:
 %ifdef TIE_HEAD
     times 15 dd 0.0
+%elifdef NONFINITE_HEAD
+    dd 0x7fc00001
+    times 14 dd 0.0
 %else
     dd 0.25, 0.5, -0.5
     dd -0.75, 0.25, 0.125

@@ -9,8 +9,9 @@ extern vkGetPhysicalDeviceQueueFamilyProperties, vkCreateDevice, vkGetDeviceQueu
 extern vkGetPhysicalDeviceMemoryProperties, vkCreateBuffer, vkGetBufferMemoryRequirements
 extern vkAllocateMemory, vkBindBufferMemory, vkMapMemory
 global vkt_open_device:function, vkt_create_buffer:function
+global vkt_create_instance:function, vkt_list_devices:function
+global vkt_select_host_memory:function
 
-VKT_MAX_DEVICES equ 32
 VKT_MAX_QUEUE_FAMILIES equ 128
 
 struc DeviceEnumeration
@@ -19,6 +20,8 @@ struc DeviceEnumeration
  .families: resb VKT_MAX_QUEUE_FAMILIES * VkQueueFamilyProperties_size
  .device_count: resd 1
  .family_count: resd 1
+ .queue_mask: resd 1
+ .pad: resd 3
 endstruc
 
 struc BufferCreation
@@ -27,6 +30,9 @@ struc BufferCreation
  .memory_properties: resb VkPhysicalDeviceMemoryProperties_size
  .allocation_info: resb VkMemoryAllocateInfo_size
  .result: resq 1
+ .preferred: resd 1
+ .fallback: resd 1
+ .pad: resq 1
 endstruc
 
 DEVICE_RESULT equ VkDeviceQueueCreateInfo_size + VkDeviceCreateInfo_size
@@ -40,23 +46,32 @@ queue_priority: dd 1.0
 
 section .text
 
-; rdi = contexto em inicialização. eax = VkResult ou -errno.
-; Cria instância e dispositivo de uma GPU com uma fila de cópia.
+; rdi = saída VkInstance. eax = VkResult. O chamador assume a posse da instância.
+vkt_create_instance:
+    mov rdx, rdi
+    lea rdi, [instance_info]
+    xor esi, esi
+    jmp vkCreateInstance wrt ..plt
+
+; rdi = contexto, esi = máscara de operações, edx = índice entre GPUs elegíveis.
+; eax = VkResult ou -errno. Cria a instância e abre uma fila na GPU indicada.
 ; Os recursos adquiridos ficam no contexto para limpeza pelo chamador.
 vkt_open_device:
     push rbx
     sub rsp, DEVICE_FRAME_SIZE
     mov rbx, rdi
-    lea rdi, [instance_info]
-    xor esi, esi
-    lea rdx, [rsp + DEVICE_RESULT]
-    call vkCreateInstance wrt ..plt
+    mov [rsp + DEVICE_RESULT + 8], esi
+    mov [rsp + DEVICE_RESULT + 12], edx
+    lea rdi, [rsp + DEVICE_RESULT]
+    call vkt_create_instance
     test eax, eax
     jnz .return
     mov rax, [rsp + DEVICE_RESULT]
     mov [rbx + VulkanTransfer.instance], rax
 
     mov rdi, rbx
+    mov esi, [rsp + DEVICE_RESULT + 8]
+    mov edx, [rsp + DEVICE_RESULT + 12]
     call choose_device
     test eax, eax
     jnz .return
@@ -92,15 +107,56 @@ vkt_open_device:
     pop rbx
     ret
 
-; rdi = contexto. eax = 0, -ENODEV ou VkResult da enumeração.
-; Filtra dispositivos CPU e seleciona uma família com operações de cópia.
+; rdi = contexto, esi = máscara, edx = índice. eax = 0, -ENODEV ou VkResult.
 choose_device:
     push rbx
     push r12
-    push r13
-    sub rsp, DeviceEnumeration_size
+    sub rsp, VKT_MAX_DEVICES * VulkanGpu_size + 8
     mov rbx, rdi
+    mov r12d, edx
     mov rdi, [rbx + VulkanTransfer.instance]
+    mov rdx, rsp
+    call vkt_list_devices
+    test eax, eax
+    jnz .return
+    cmp r12d, edx
+    jae .missing
+    imul r12, VulkanGpu_size
+    lea rsi, [rsp + r12]
+    mov rax, [rsi + VulkanGpu.physical_device]
+    mov [rbx + VulkanTransfer.physical_device], rax
+    mov eax, [rsi + VulkanGpu.queue_family]
+    mov [rbx + VulkanTransfer.queue_family], eax
+    mov eax, [rsi + VulkanGpu.vendor_id]
+    mov [rbx + VulkanTransfer.vendor_id], eax
+    mov eax, [rsi + VulkanGpu.device_id]
+    mov [rbx + VulkanTransfer.device_id], eax
+    lea rsi, [rsi + VulkanGpu.device_name]
+    lea rdi, [rbx + VulkanTransfer.device_name]
+    mov ecx, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE
+    rep movsb
+    xor eax, eax
+    jmp .return
+.missing:
+    mov eax, -ENODEV
+.return:
+    add rsp, VKT_MAX_DEVICES * VulkanGpu_size + 8
+    pop r12
+    pop rbx
+    ret
+
+; rdi = instância emprestada, esi = máscara, rdx = array de VKT_MAX_DEVICES VulkanGpu.
+; eax = VkResult, edx = quantidade em caso de sucesso. Os handles dependem da instância.
+; Preserva a ordem do loader e inclui somente GPUs com uma família elegível.
+vkt_list_devices:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, DeviceEnumeration_size + 8
+    mov rbx, rdx
+    xor r14d, r14d
+    mov [rsp + DeviceEnumeration.queue_mask], esi
     lea rsi, [rsp + DeviceEnumeration.device_count]
     mov dword [rsi], VKT_MAX_DEVICES
     lea rdx, [rsp + DeviceEnumeration.devices]
@@ -111,7 +167,7 @@ choose_device:
     xor r12d, r12d
 .next_device:
     cmp r12d, [rsp + DeviceEnumeration.device_count]
-    jae .missing
+    jae .done
     mov r13, [rsp + DeviceEnumeration.devices + r12 * 8]
     inc r12d
     mov rdi, r13
@@ -130,40 +186,47 @@ choose_device:
     call vkGetPhysicalDeviceQueueFamilyProperties wrt ..plt
     xor ecx, ecx
     lea rdx, [rsp + DeviceEnumeration.families]
+    mov r8d, [rsp + DeviceEnumeration.queue_mask]
 .next_family:
     cmp ecx, [rsp + DeviceEnumeration.family_count]
     jae .next_device
     cmp dword [rdx + VkQueueFamilyProperties.queueCount], 0
     je .advance
-    test dword [rdx + VkQueueFamilyProperties.queueFlags], VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT
+    test [rdx + VkQueueFamilyProperties.queueFlags], r8d
     jnz .found
 .advance:
     inc ecx
     add rdx, VkQueueFamilyProperties_size
     jmp .next_family
 .found:
-    mov [rbx + VulkanTransfer.physical_device], r13
-    mov [rbx + VulkanTransfer.queue_family], ecx
+    mov [rbx + VulkanGpu.physical_device], r13
+    mov [rbx + VulkanGpu.queue_family], ecx
     mov eax, [rsp + DeviceEnumeration.properties + VkPhysicalDeviceProperties.vendorID]
-    mov [rbx + VulkanTransfer.vendor_id], eax
+    mov [rbx + VulkanGpu.vendor_id], eax
     mov eax, [rsp + DeviceEnumeration.properties + VkPhysicalDeviceProperties.deviceID]
-    mov [rbx + VulkanTransfer.device_id], eax
+    mov [rbx + VulkanGpu.device_id], eax
+    mov eax, [rsp + DeviceEnumeration.properties + VkPhysicalDeviceProperties.apiVersion]
+    mov [rbx + VulkanGpu.api_version], eax
     lea rsi, [rsp + DeviceEnumeration.properties + VkPhysicalDeviceProperties.deviceName]
-    lea rdi, [rbx + VulkanTransfer.device_name]
+    lea rdi, [rbx + VulkanGpu.device_name]
     mov ecx, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE
     rep movsb
+    add rbx, VulkanGpu_size
+    inc r14d
+    jmp .next_device
+.done:
+    mov edx, r14d
     xor eax, eax
-    jmp .return
-.missing:
-    mov eax, -ENODEV
 .return:
-    add rsp, DeviceEnumeration_size
+    add rsp, DeviceEnumeration_size + 8
+    pop r14
     pop r13
     pop r12
     pop rbx
     ret
 
-; rdi = contexto, rsi = buffer zerado, rdx = bytes, ecx = uso Vulkan.
+; rdi = contexto, rsi = buffer zerado, rdx = bytes, ecx = uso Vulkan,
+; r8d = flags de memória preferidas, ou zero para o primeiro tipo compatível.
 ; eax = VkResult. O buffer tem alocação própria e mapa persistente integral.
 ; Os recursos adquiridos ficam no descritor para limpeza pelo chamador.
 vkt_create_buffer:
@@ -174,6 +237,7 @@ vkt_create_buffer:
     mov rbx, rdi
     mov r12, rsi
     mov r13d, ecx
+    mov [rsp + BufferCreation.preferred], r8d
     vkt_init_info rsp + BufferCreation.buffer_info, VkBufferCreateInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
     lea rsi, [rsp + BufferCreation.buffer_info]
     mov [rsi + VkBufferCreateInfo.size], rdx
@@ -195,19 +259,14 @@ vkt_create_buffer:
     lea rsi, [rsp + BufferCreation.memory_properties]
     call vkGetPhysicalDeviceMemoryProperties wrt ..plt
 
-    lea rsi, [rsp + BufferCreation.memory_properties]
-    mov eax, [rsp + BufferCreation.requirements + VkMemoryRequirements.memoryTypeBits]
-    xor r13d, r13d
-.memory_type:
-    cmp r13d, [rsi + VkPhysicalDeviceMemoryProperties.memoryTypeCount]
-    jae .missing
-    bt eax, r13d
-    jnc .next_type
-    test dword [rsi + r13 * VkMemoryType_size + VkPhysicalDeviceMemoryProperties.memoryTypes + VkMemoryType.propertyFlags], VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-    jnz .allocate
-.next_type:
-    inc r13d
-    jmp .memory_type
+    lea rdi, [rsp + BufferCreation.memory_properties]
+    mov esi, [rsp + BufferCreation.requirements + VkMemoryRequirements.memoryTypeBits]
+    mov edx, [rsp + BufferCreation.preferred]
+    call vkt_select_host_memory
+    test eax, eax
+    js .missing
+    mov r13d, eax
+    mov [rsp + BufferCreation.fallback], edx
 
 .allocate:
     vkt_init_info rsp + BufferCreation.allocation_info, VkMemoryAllocateInfo, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
@@ -220,7 +279,7 @@ vkt_create_buffer:
     lea rcx, [rsp + BufferCreation.result]
     call vkAllocateMemory wrt ..plt
     test eax, eax
-    jnz .return
+    jnz .allocation_error
     mov rax, [rsp + BufferCreation.result]
     mov [r12 + VulkanTransferBuffer.memory], rax
 
@@ -245,6 +304,15 @@ vkt_create_buffer:
     mov [r12 + VulkanTransferBuffer.mapped], rax
     xor eax, eax
     jmp .return
+.allocation_error:
+    ; Se o heap preferido estiver cheio, tenta o tipo original uma vez.
+    cmp eax, VK_ERROR_OUT_OF_DEVICE_MEMORY
+    jne .return
+    mov ecx, [rsp + BufferCreation.fallback]
+    cmp r13d, ecx
+    je .return
+    mov r13d, ecx
+    jmp .allocate
 .missing:
     mov eax, VK_ERROR_FEATURE_NOT_PRESENT
 .return:
@@ -252,4 +320,37 @@ vkt_create_buffer:
     pop r13
     pop r12
     pop rbx
+    ret
+
+; rdi = propriedades do dispositivo, esi = memoryTypeBits do buffer,
+; edx = flags preferidas. eax = tipo selecionado, edx = primeiro compatível.
+; Retorna -1 em ambos se nenhum tipo visível ao host atender ao buffer.
+vkt_select_host_memory:
+    mov r8d, edx
+    mov edx, -1
+    mov r9d, [rdi + VkPhysicalDeviceMemoryProperties.memoryTypeCount]
+    cmp r9d, VK_MAX_MEMORY_TYPES
+    ja .fallback
+    xor ecx, ecx
+.type:
+    cmp ecx, r9d
+    jae .fallback
+    bt esi, ecx
+    jnc .next
+    mov eax, [rdi + rcx * VkMemoryType_size + VkPhysicalDeviceMemoryProperties.memoryTypes + VkMemoryType.propertyFlags]
+    test eax, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+    jz .next
+    cmp edx, -1
+    cmove edx, ecx
+    and eax, r8d
+    cmp eax, r8d
+    je .preferred
+.next:
+    inc ecx
+    jmp .type
+.preferred:
+    mov eax, ecx
+    ret
+.fallback:
+    mov eax, edx
     ret

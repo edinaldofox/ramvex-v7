@@ -6,6 +6,7 @@ default rel
 
 extern arena_checkpoint, arena_alloc, arena_rollback, kv_cache_get, kv_cache_get_draft
 global attention_f32_scalar:function, attention_f32_scalar_draft:function
+global attention_f32_scalar_slice_draft:function, exp_nonpositive:function
 
 struc AttentionScore
  .score: resq 1
@@ -28,6 +29,8 @@ struc AttentionFrame
  .mxcsr: resd 1
  .include_draft: resd 1
  .failure: resq 1
+ .head_offset: resq 1
+ .pad: resq 1
 endstruc
 
 ; TwoSum conserva o erro do arredondamento na soma compensada.
@@ -74,6 +77,12 @@ attention_f32_scalar:
 ; Mesma ABI. Consulta também pares provisórios com posse exclusiva do cache.
 attention_f32_scalar_draft:
     mov r10d, 1
+    jmp attention_impl
+
+; Mesma ABI incluindo pares provisórios. O sétimo argumento é o
+; deslocamento em bytes de uma cabeça dentro de cada vetor K e V.
+attention_f32_scalar_slice_draft:
+    mov r10d, 3
 attention_impl:
     test rdi, rdi
     jz .invalid
@@ -102,8 +111,20 @@ attention_impl:
     shr rax, 62
     jnz .overflow
     lea r11, [r9 * 4]
+    test r10b, 2
+    jnz .check_slice
     cmp r11, [rdi + KvCache.vector_bytes]
     jne .invalid
+    jmp .check_vectors
+.check_slice:
+    mov rax, [rsp + 8]
+    test al, 3
+    jnz .invalid
+    add rax, r11
+    jc .overflow
+    cmp rax, [rdi + KvCache.vector_bytes]
+    ja .invalid
+.check_vectors:
     lea rax, [rdx + r11]
     cmp rax, rdx
     jb .overflow
@@ -152,6 +173,12 @@ attention_impl:
     mov [rsp + AttentionFrame.cache], rdi
     mov [rsp + AttentionFrame.workspace_bytes], r11
     mov [rsp + AttentionFrame.include_draft], r10d
+    xor eax, eax
+    test r10b, 2
+    jz .store_offset
+    mov rax, [rsp + AttentionFrame_size + 7 * 8]
+.store_offset:
+    mov [rsp + AttentionFrame.head_offset], rax
 
     mov rdi, rbx
     call arena_checkpoint
@@ -197,6 +224,7 @@ attention_impl:
     test rax, rax
     jnz .restore_fpu_error
     mov rsi, [rsp + AttentionFrame.entry + KvEntry.key]
+    add rsi, [rsp + AttentionFrame.head_offset]
     xor ecx, ecx
     xorpd xmm0, xmm0
     xorpd xmm3, xmm3
@@ -221,6 +249,7 @@ attention_impl:
     add r9, [rsp + AttentionFrame.scores]
     movsd [r9 + AttentionScore.score], xmm0
     mov rax, [rsp + AttentionFrame.entry + KvEntry.value]
+    add rax, [rsp + AttentionFrame.head_offset]
     mov [r9 + AttentionScore.value], rax
     maxsd xmm0, [rsp + AttentionFrame.maximum]
     movsd [rsp + AttentionFrame.maximum], xmm0

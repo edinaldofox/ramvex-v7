@@ -1,0 +1,1457 @@
+; Operações residentes do Qwen3. Buffer 0 tem uma faixa de pesos do GGUF.
+; Buffer 1 contém status, próximo ID, ID e posição de entrada e ativações.
+; O segundo conjunto aponta para o cache K/V das camadas atuais. O host
+; grava os despachos e as dependências de memória entre operações.
+; Push: operação, saída, entrada, pesos/cache, primeira linha ou posição,
+; linhas, colunas, parâmetro, passo, tipo, passo de cache e posições na faixa.
+; A atenção em blocos também recebe a base dos máximos e denominadores.
+    OpCapability Shader
+    %glsl = OpExtInstImport "GLSL.std.450"
+    OpMemoryModel Logical GLSL450
+    OpEntryPoint GLCompute %main "main" %group_id %lane_id %groups
+    OpExecutionMode %main LocalSize 32 1 1
+    OpDecorate %group_id BuiltIn WorkgroupId
+    OpDecorate %lane_id BuiltIn LocalInvocationIndex
+    OpDecorate %groups BuiltIn NumWorkgroups
+    OpDecorate %words ArrayStride 4
+    OpDecorate %storage BufferBlock
+    OpMemberDecorate %storage 0 Offset 0
+    OpDecorate %weights DescriptorSet 0
+    OpDecorate %weights Binding 0
+    OpDecorate %weights NonWritable
+    OpDecorate %state DescriptorSet 0
+    OpDecorate %state Binding 1
+    OpDecorate %cache DescriptorSet 1
+    OpDecorate %cache Binding 0
+    OpDecorate %push Block
+    OpMemberDecorate %push 0 Offset 0
+    OpMemberDecorate %push 1 Offset 4
+    OpMemberDecorate %push 2 Offset 8
+    OpMemberDecorate %push 3 Offset 12
+    OpMemberDecorate %push 4 Offset 16
+    OpMemberDecorate %push 5 Offset 20
+    OpMemberDecorate %push 6 Offset 24
+    OpMemberDecorate %push 7 Offset 28
+    OpMemberDecorate %push 8 Offset 32
+    OpMemberDecorate %push 9 Offset 36
+    OpMemberDecorate %push 10 Offset 40
+    OpMemberDecorate %push 11 Offset 44
+    OpMemberDecorate %push 12 Offset 48
+    OpDecorate %decode_half_sub NoContraction
+    OpDecorate %weight_q4_center NoContraction
+    OpDecorate %weight_q4_result NoContraction
+    OpDecorate %weight_q8_result NoContraction
+    OpDecorate %reduce_float_sum NoContraction
+    OpDecorate %project_product NoContraction
+    OpDecorate %project_sum NoContraction
+    OpDecorate %normalize_x2 NoContraction
+    OpDecorate %normalize_sum_next NoContraction
+    OpDecorate %normalize_mean NoContraction
+    OpDecorate %normalize_variance NoContraction
+    OpDecorate %normalize_lo_unit NoContraction
+    OpDecorate %normalize_lo_norm NoContraction
+    OpDecorate %normalize_hi_unit NoContraction
+    OpDecorate %normalize_hi_norm NoContraction
+    OpDecorate %normalize_theta_exp NoContraction
+    OpDecorate %normalize_angle NoContraction
+    OpDecorate %normalize_ac NoContraction
+    OpDecorate %normalize_bs NoContraction
+    OpDecorate %normalize_rotated_a NoContraction
+    OpDecorate %normalize_as NoContraction
+    OpDecorate %normalize_bc NoContraction
+    OpDecorate %normalize_rotated_b NoContraction
+    OpDecorate %scores_prod NoContraction
+    OpDecorate %scores_total NoContraction
+    OpDecorate %scores_value NoContraction
+    OpDecorate %attend_shifted NoContraction
+    OpDecorate %attend_sum_local NoContraction
+    OpDecorate %attend_prob_norm NoContraction
+    OpDecorate %attend_v_weighted NoContraction
+    OpDecorate %attend_v_acc_next NoContraction
+    OpDecorate %tile_old_scale NoContraction
+    OpDecorate %tile_old_weight NoContraction
+    OpDecorate %tile_weight NoContraction
+    OpDecorate %tile_seed_scaled NoContraction
+    OpDecorate %tile_v_weighted NoContraction
+    OpDecorate %tile_v_acc_next NoContraction
+    OpDecorate %pointwise_sum NoContraction
+    OpDecorate %pointwise_denominator NoContraction
+    OpDecorate %pointwise_sigmoid NoContraction
+    OpDecorate %pointwise_swish NoContraction
+    OpDecorate %pointwise_activation NoContraction
+
+%void = OpTypeVoid
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%bool = OpTypeBool
+%vec3 = OpTypeVector %uint 3
+%center_q6 = OpConstant %int 32
+%true = OpConstantTrue %bool
+%false = OpConstantFalse %bool
+%u0 = OpConstant %uint 0
+%u1 = OpConstant %uint 1
+%u2 = OpConstant %uint 2
+%u3 = OpConstant %uint 3
+%u4 = OpConstant %uint 4
+%u5 = OpConstant %uint 5
+%u6 = OpConstant %uint 6
+%u7 = OpConstant %uint 7
+%u8 = OpConstant %uint 8
+%u9 = OpConstant %uint 9
+%u10 = OpConstant %uint 10
+%u11 = OpConstant %uint 11
+%u12 = OpConstant %uint 12
+%u13 = OpConstant %uint 13
+%u15 = OpConstant %uint 15
+%u16 = OpConstant %uint 16
+%u18 = OpConstant %uint 18
+%u31 = OpConstant %uint 31
+%u32 = OpConstant %uint 32
+%u34 = OpConstant %uint 34
+%u48 = OpConstant %uint 48
+%u63 = OpConstant %uint 63
+%u128 = OpConstant %uint 128
+%u144 = OpConstant %uint 144
+%u176 = OpConstant %uint 176
+%u192 = OpConstant %uint 192
+%u208 = OpConstant %uint 208
+%u210 = OpConstant %uint 210
+%u328 = OpConstant %uint 328
+%u1023 = OpConstant %uint 1023
+%u31744 = OpConstant %uint 31744
+%u32767 = OpConstant %uint 32767
+%u32768 = OpConstant %uint 32768
+%u65535 = OpConstant %uint 65535
+%u939524096 = OpConstant %uint 939524096
+%u2139095040 = OpConstant %uint 2139095040
+%u4294967295 = OpConstant %uint 4294967295
+%fzero = OpConstant %float 0
+%fone = OpConstant %float 1
+%f16_unit = OpConstant %float 0x1p-24
+%lowest = OpConstant %float -3.402823466e+38
+%eight_f = OpConstant %float 8
+%words = OpTypeRuntimeArray %uint
+%storage = OpTypeStruct %words
+%push = OpTypeStruct %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint %uint
+%shared_array = OpTypeArray %uint %u32
+%ptr_storage = OpTypePointer Uniform %storage
+%ptr_word = OpTypePointer Uniform %uint
+%ptr_push = OpTypePointer PushConstant %push
+%ptr_push_word = OpTypePointer PushConstant %uint
+%ptr_vec3 = OpTypePointer Input %vec3
+%ptr_input_word = OpTypePointer Input %uint
+%ptr_shared_array = OpTypePointer Workgroup %shared_array
+%ptr_shared_word = OpTypePointer Workgroup %uint
+%weights = OpVariable %ptr_storage Uniform
+%state = OpVariable %ptr_storage Uniform
+%cache = OpVariable %ptr_storage Uniform
+%params = OpVariable %ptr_push PushConstant
+%group_id = OpVariable %ptr_vec3 Input
+%groups = OpVariable %ptr_vec3 Input
+%lane_id = OpVariable %ptr_input_word Input
+%shared = OpVariable %ptr_shared_array Workgroup
+%unpack6_sig = OpTypeFunction %float %uint %uint %uint
+%unpack45_sig = OpTypeFunction %float %uint %uint %uint %bool
+%sig2 = OpTypeFunction %uint %uint
+%sig3 = OpTypeFunction %float %uint
+%sig4 = OpTypeFunction %float %float %bool
+%sig5 = OpTypeFunction %void %float
+%sig6 = OpTypeFunction %uint
+%sig7 = OpTypeFunction %void
+%sig8 = OpTypeFunction %void %bool
+%store_sig = OpTypeFunction %void %uint %uint %bool
+%softmax_sig = OpTypeFunction %float %uint %uint
+%exp_sum_sig = OpTypeFunction %float %uint %uint %float
+
+; Endereços de pesos em bytes. O upload começa com ID e posição.
+%weight_word = OpFunction %uint Inline %sig2
+%weight_word_address = OpFunctionParameter %uint
+%weight_word_entry = OpLabel
+%weight_word_word = OpShiftRightLogical %uint %weight_word_address %u2
+%weight_word_ptr = OpAccessChain %ptr_word %weights %u0 %weight_word_word
+%weight_word_value = OpLoad %uint %weight_word_ptr
+    OpReturnValue %weight_word_value
+    OpFunctionEnd
+
+%read_byte = OpFunction %uint Inline %sig2
+%read_byte_address = OpFunctionParameter %uint
+%read_byte_entry = OpLabel
+%read_byte_rem = OpBitwiseAnd %uint %read_byte_address %u3
+%read_byte_shift = OpShiftLeftLogical %uint %read_byte_rem %u3
+%read_byte_word = OpFunctionCall %uint %weight_word %read_byte_address
+%read_byte_byte = OpBitFieldUExtract %uint %read_byte_word %read_byte_shift %u8
+    OpReturnValue %read_byte_byte
+    OpFunctionEnd
+
+%read_half = OpFunction %uint Inline %sig2
+%read_half_address = OpFunctionParameter %uint
+%read_half_entry = OpLabel
+%read_half_part = OpBitwiseAnd %uint %read_half_address %u2
+%read_half_shift = OpShiftLeftLogical %uint %read_half_part %u3
+%read_half_word = OpFunctionCall %uint %weight_word %read_half_address
+%read_half_half = OpBitFieldUExtract %uint %read_half_word %read_half_shift %u16
+    OpReturnValue %read_half_half
+    OpFunctionEnd
+
+%read_shifted = OpFunction %uint Inline %sig2
+%read_shifted_address = OpFunctionParameter %uint
+%read_shifted_entry = OpLabel
+%read_shifted_lo = OpFunctionCall %uint %read_half %read_shifted_address
+%read_shifted_next = OpIAdd %uint %read_shifted_address %u2
+%read_shifted_hi = OpFunctionCall %uint %read_half %read_shifted_next
+%read_shifted_upper = OpShiftLeftLogical %uint %read_shifted_hi %u16
+%read_shifted_value = OpBitwiseOr %uint %read_shifted_lo %read_shifted_upper
+    OpReturnValue %read_shifted_value
+    OpFunctionEnd
+
+%decode_half = OpFunction %float Inline %sig3
+%decode_half_bits = OpFunctionParameter %uint
+%decode_half_entry = OpLabel
+%decode_half_signed = OpBitwiseAnd %uint %decode_half_bits %u32768
+%decode_half_sign = OpShiftLeftLogical %uint %decode_half_signed %u16
+%decode_half_exp = OpBitwiseAnd %uint %decode_half_bits %u31744
+%decode_half_mant = OpBitwiseAnd %uint %decode_half_bits %u1023
+%decode_half_payload = OpShiftLeftLogical %uint %decode_half_mant %u13
+%decode_half_special = OpBitwiseOr %uint %u2139095040 %decode_half_payload
+%decode_half_magnitude = OpBitwiseAnd %uint %decode_half_bits %u32767
+%decode_half_shifted = OpShiftLeftLogical %uint %decode_half_magnitude %u13
+%decode_half_regular = OpIAdd %uint %decode_half_shifted %u939524096
+%decode_half_fraction = OpConvertUToF %float %decode_half_mant
+%decode_half_sub = OpFMul %float %decode_half_fraction %f16_unit
+%decode_half_sub_bits = OpBitcast %uint %decode_half_sub
+%decode_half_subnormal = OpIEqual %bool %decode_half_exp %u0
+%decode_half_finite = OpSelect %uint %decode_half_subnormal %decode_half_sub_bits %decode_half_regular
+%decode_half_invalid = OpIEqual %bool %decode_half_exp %u31744
+%decode_half_value = OpSelect %uint %decode_half_invalid %decode_half_special %decode_half_finite
+%decode_half_signed_value = OpBitwiseOr %uint %decode_half_value %decode_half_sign
+%decode_half_result = OpBitcast %float %decode_half_signed_value
+    OpReturnValue %decode_half_result
+    OpFunctionEnd
+
+; Q4_K e Q5_K compartilham as escalas FP16 e as subescalas de seis bits.
+; Q5_K acrescenta 32 bytes com o quinto bit antes dos nibbles.
+%unpack_q45     = OpFunction %float Inline %unpack45_sig
+%q4_base        = OpFunctionParameter %uint
+%q4_group       = OpFunctionParameter %uint
+%q4_lane        = OpFunctionParameter %uint
+%has_high_bit   = OpFunctionParameter %bool
+%q4_start       = OpLabel
+%q4_delta_word  = OpFunctionCall %uint %read_shifted %q4_base
+%q4_delta_bits  = OpBitwiseAnd %uint %q4_delta_word %u65535
+%q4_delta       = OpFunctionCall %float %decode_half %q4_delta_bits
+%q4_min_bits    = OpShiftRightLogical %uint %q4_delta_word %u16
+%q4_min_delta   = OpFunctionCall %float %decode_half %q4_min_bits
+%q4_scale_base  = OpIAdd %uint %q4_base %u4
+%q4_scale_byte  = OpIAdd %uint %q4_scale_base %q4_group
+%q4_min_byte    = OpIAdd %uint %q4_scale_byte %u4
+%q4_scale0      = OpFunctionCall %uint %read_byte %q4_scale_byte
+%q4_min0        = OpFunctionCall %uint %read_byte %q4_min_byte
+%q4_simple      = OpULessThan %bool %q4_group %u4
+                  OpSelectionMerge %q4_merge None
+                  OpBranchConditional %q4_simple %q4_direct %q4_split
+
+%q4_direct      = OpLabel
+%q4_scale_low   = OpBitwiseAnd %uint %q4_scale0 %u63
+%q4_min_low     = OpBitwiseAnd %uint %q4_min0 %u63
+                  OpBranch %q4_merge
+
+%q4_split       = OpLabel
+%q4_extra_addr  = OpIAdd %uint %q4_base %q4_group
+%q4_extra       = OpFunctionCall %uint %read_byte %q4_extra_addr
+%q4_hi_scale    = OpShiftRightLogical %uint %q4_extra %u6
+%q4_hi_min      = OpShiftRightLogical %uint %q4_scale0 %u6
+%q4_scaled_hi   = OpShiftLeftLogical %uint %q4_hi_scale %u4
+%q4_min_hi      = OpShiftLeftLogical %uint %q4_hi_min %u4
+%q4_scale_nib   = OpBitwiseAnd %uint %q4_min0 %u15
+%q4_min_nib     = OpShiftRightLogical %uint %q4_min0 %u4
+%q4_scale_full  = OpBitwiseOr %uint %q4_scaled_hi %q4_scale_nib
+%q4_min_full    = OpBitwiseOr %uint %q4_min_hi %q4_min_nib
+                  OpBranch %q4_merge
+
+%q4_merge       = OpLabel
+%q4_scale       = OpPhi %uint %q4_scale_low %q4_direct %q4_scale_full %q4_split
+%q4_min         = OpPhi %uint %q4_min_low %q4_direct %q4_min_full %q4_split
+%q4_scale_f32   = OpConvertUToF %float %q4_scale
+%q4_min_f32     = OpConvertUToF %float %q4_min
+%q4_multiplier  = OpFMul %float %q4_delta %q4_scale_f32
+%q4_bias        = OpFMul %float %q4_min_delta %q4_min_f32
+%q4_pair        = OpShiftRightLogical %uint %q4_group %u1
+%q4_pair_offset = OpIMul %uint %q4_pair %u32
+%quant_offset   = OpSelect %uint %has_high_bit %u48 %u16
+%q4_quant_base  = OpIAdd %uint %q4_base %quant_offset
+%q4_quant_group = OpIAdd %uint %q4_quant_base %q4_pair_offset
+%q4_quant_index = OpIAdd %uint %q4_quant_group %q4_lane
+%q4_packed      = OpFunctionCall %uint %read_byte %q4_quant_index
+%q4_parity      = OpBitwiseAnd %uint %q4_group %u1
+%q4_shift       = OpIMul %uint %q4_parity %u4
+%quant_low      = OpBitFieldUExtract %uint %q4_packed %q4_shift %u4
+                  OpSelectionMerge %quant_ready None
+                  OpBranchConditional %has_high_bit %q5_high %quant_ready
+
+%q5_high        = OpLabel
+%q5_high_base   = OpIAdd %uint %q4_base %u16
+%q5_high_index  = OpIAdd %uint %q5_high_base %q4_lane
+%q5_high_packed = OpFunctionCall %uint %read_byte %q5_high_index
+%q5_high_bit    = OpBitFieldUExtract %uint %q5_high_packed %q4_group %u1
+%q5_top         = OpShiftLeftLogical %uint %q5_high_bit %u4
+%q5_quant       = OpBitwiseOr %uint %quant_low %q5_top
+                  OpBranch %quant_ready
+
+%quant_ready    = OpLabel
+%quant          = OpPhi %uint %quant_low %q4_merge %q5_quant %q5_high
+%q4_quant_f32   = OpConvertUToF %float %quant
+%q4_scaled      = OpFMul %float %q4_multiplier %q4_quant_f32
+%q4_weight      = OpFSub %float %q4_scaled %q4_bias
+                  OpReturnValue %q4_weight
+                  OpFunctionEnd
+
+; Q6_K. Cada metade de 128 elementos tem quatro grupos de 32.
+; A escala de oito bits com sinal muda a cada 16 elementos.
+%unpack_q6      = OpFunction %float Inline %unpack6_sig
+%q6_base        = OpFunctionParameter %uint
+%q6_group       = OpFunctionParameter %uint
+%q6_lane        = OpFunctionParameter %uint
+%q6_start       = OpLabel
+%q6_half        = OpShiftRightLogical %uint %q6_group %u2
+%q6_local       = OpBitwiseAnd %uint %q6_group %u3
+%q6_half_low    = OpShiftLeftLogical %uint %q6_half %u6
+%q6_parity      = OpBitwiseAnd %uint %q6_local %u1
+%q6_low_group   = OpShiftLeftLogical %uint %q6_parity %u5
+%q6_low_start   = OpIAdd %uint %q6_base %q6_half_low
+%q6_low_bank    = OpIAdd %uint %q6_low_start %q6_low_group
+%q6_low_index   = OpIAdd %uint %q6_low_bank %q6_lane
+%q6_low_packed  = OpFunctionCall %uint %read_byte %q6_low_index
+%q6_low_select  = OpBitwiseAnd %uint %q6_local %u2
+%q6_low_shift   = OpShiftLeftLogical %uint %q6_low_select %u1
+%q6_low         = OpBitFieldUExtract %uint %q6_low_packed %q6_low_shift %u4
+%q6_high_base   = OpIAdd %uint %q6_base %u128
+%q6_half_high   = OpShiftLeftLogical %uint %q6_half %u5
+%q6_high_bank   = OpIAdd %uint %q6_high_base %q6_half_high
+%q6_high_index  = OpIAdd %uint %q6_high_bank %q6_lane
+%q6_high_packed = OpFunctionCall %uint %read_byte %q6_high_index
+%q6_high_shift  = OpIMul %uint %q6_local %u2
+%q6_high        = OpBitFieldUExtract %uint %q6_high_packed %q6_high_shift %u2
+%q6_top         = OpShiftLeftLogical %uint %q6_high %u4
+%q6_quant       = OpBitwiseOr %uint %q6_top %q6_low
+%q6_signed      = OpBitcast %int %q6_quant
+%q6_centered    = OpISub %int %q6_signed %center_q6
+%q6_scale_base  = OpIAdd %uint %q6_base %u192
+%q6_scale_group = OpIMul %uint %q6_group %u2
+%q6_scale_pair  = OpIAdd %uint %q6_scale_base %q6_scale_group
+%q6_scale_side  = OpShiftRightLogical %uint %q6_lane %u4
+%q6_scale_index = OpIAdd %uint %q6_scale_pair %q6_scale_side
+%q6_scale_word  = OpFunctionCall %uint %read_byte %q6_scale_index
+%q6_scale_bits  = OpBitcast %int %q6_scale_word
+%q6_scale       = OpBitFieldSExtract %int %q6_scale_bits %u0 %u8
+%q6_scaled      = OpIMul %int %q6_centered %q6_scale
+%q6_scaled_f32  = OpConvertSToF %float %q6_scaled
+%q6_delta_index = OpIAdd %uint %q6_base %u208
+%q6_delta_word  = OpFunctionCall %uint %read_half %q6_delta_index
+%q6_delta       = OpFunctionCall %float %decode_half %q6_delta_word
+%q6_weight      = OpFMul %float %q6_scaled_f32 %q6_delta
+                  OpReturnValue %q6_weight
+                  OpFunctionEnd
+
+; Desquantiza um elemento diretamente no dispositivo.
+%weight = OpFunction %float Inline %unpack6_sig
+%weight_row = OpFunctionParameter %uint
+%weight_col = OpFunctionParameter %uint
+%weight_type = OpFunctionParameter %uint
+%weight_entry = OpLabel
+    OpSelectionMerge %weight_complete None
+    OpSwitch %weight_type %weight_unknown 0 %weight_f32 1 %weight_f16 30 %weight_bf16 2 %weight_q4 8 %weight_q8 12 %weight_q4k 13 %weight_q5k 14 %weight_q6k
+%weight_f32 = OpLabel
+%weight_f32_col = OpShiftLeftLogical %uint %weight_col %u2
+%weight_f32_addr = OpIAdd %uint %weight_row %weight_f32_col
+%weight_f32_word = OpFunctionCall %uint %weight_word %weight_f32_addr
+%weight_fp32 = OpBitcast %float %weight_f32_word
+    OpBranch %weight_complete
+%weight_f16 = OpLabel
+%weight_f16_col = OpShiftLeftLogical %uint %weight_col %u1
+%weight_f16_addr = OpIAdd %uint %weight_row %weight_f16_col
+%weight_f16_bits = OpFunctionCall %uint %read_half %weight_f16_addr
+%weight_fp16 = OpFunctionCall %float %decode_half %weight_f16_bits
+    OpBranch %weight_complete
+%weight_bf16 = OpLabel
+%weight_bf16_col = OpShiftLeftLogical %uint %weight_col %u1
+%weight_bf16_addr = OpIAdd %uint %weight_row %weight_bf16_col
+%weight_bf16_bits = OpFunctionCall %uint %read_half %weight_bf16_addr
+%weight_bf16_f32 = OpShiftLeftLogical %uint %weight_bf16_bits %u16
+%weight_bfloat = OpBitcast %float %weight_bf16_f32
+    OpBranch %weight_complete
+%weight_q4 = OpLabel
+%weight_q4_block = OpShiftRightLogical %uint %weight_col %u5
+%weight_q4_offset = OpIMul %uint %weight_q4_block %u18
+%weight_q4_base = OpIAdd %uint %weight_row %weight_q4_offset
+%weight_q4_dt = OpFunctionCall %uint %read_half %weight_q4_base
+%weight_q4_d = OpFunctionCall %float %decode_half %weight_q4_dt
+%weight_q4_begin = OpIAdd %uint %weight_q4_base %u2
+%weight_q4_low_col = OpBitwiseAnd %uint %weight_col %u15
+%weight_q4_index = OpIAdd %uint %weight_q4_begin %weight_q4_low_col
+%weight_q4_high = OpBitwiseAnd %uint %weight_col %u16
+%weight_q4_shift = OpShiftRightLogical %uint %weight_q4_high %u2
+%weight_q4_byte = OpFunctionCall %uint %read_byte %weight_q4_index
+%weight_q4_q = OpBitFieldUExtract %uint %weight_q4_byte %weight_q4_shift %u4
+%weight_q4_qf = OpConvertUToF %float %weight_q4_q
+%weight_q4_center = OpFSub %float %weight_q4_qf %eight_f
+%weight_q4_result = OpFMul %float %weight_q4_d %weight_q4_center
+    OpBranch %weight_complete
+%weight_q8 = OpLabel
+%weight_q8_block = OpShiftRightLogical %uint %weight_col %u5
+%weight_q8_offset = OpIMul %uint %weight_q8_block %u34
+%weight_q8_base = OpIAdd %uint %weight_row %weight_q8_offset
+%weight_q8_dt = OpFunctionCall %uint %read_half %weight_q8_base
+%weight_q8_d = OpFunctionCall %float %decode_half %weight_q8_dt
+%weight_q8_begin = OpIAdd %uint %weight_q8_base %u2
+%weight_q8_lane = OpBitwiseAnd %uint %weight_col %u31
+%weight_q8_index = OpIAdd %uint %weight_q8_begin %weight_q8_lane
+%weight_q8_byte = OpFunctionCall %uint %read_byte %weight_q8_index
+%weight_q8_q_bits = OpBitcast %int %weight_q8_byte
+%weight_q8_q = OpBitFieldSExtract %int %weight_q8_q_bits %u0 %u8
+%weight_q8_weight = OpConvertSToF %float %weight_q8_q
+%weight_q8_result = OpFMul %float %weight_q8_d %weight_q8_weight
+    OpBranch %weight_complete
+%weight_q4k = OpLabel
+%weight_q4k_block = OpShiftRightLogical %uint %weight_col %u8
+%weight_q4k_offset = OpIMul %uint %weight_q4k_block %u144
+%weight_q4k_base = OpIAdd %uint %weight_row %weight_q4k_offset
+%weight_q4k_group_raw = OpShiftRightLogical %uint %weight_col %u5
+%weight_q4k_group = OpBitwiseAnd %uint %weight_q4k_group_raw %u7
+%weight_q4k_lane = OpBitwiseAnd %uint %weight_col %u31
+%weight_q4k_value = OpFunctionCall %float %unpack_q45 %weight_q4k_base %weight_q4k_group %weight_q4k_lane %false
+    OpBranch %weight_complete
+%weight_q5k = OpLabel
+%weight_q5k_block = OpShiftRightLogical %uint %weight_col %u8
+%weight_q5k_offset = OpIMul %uint %weight_q5k_block %u176
+%weight_q5k_base = OpIAdd %uint %weight_row %weight_q5k_offset
+%weight_q5k_group_raw = OpShiftRightLogical %uint %weight_col %u5
+%weight_q5k_group = OpBitwiseAnd %uint %weight_q5k_group_raw %u7
+%weight_q5k_lane = OpBitwiseAnd %uint %weight_col %u31
+%weight_q5k_value = OpFunctionCall %float %unpack_q45 %weight_q5k_base %weight_q5k_group %weight_q5k_lane %true
+    OpBranch %weight_complete
+%weight_q6k = OpLabel
+%weight_q6k_block = OpShiftRightLogical %uint %weight_col %u8
+%weight_q6k_offset = OpIMul %uint %weight_q6k_block %u210
+%weight_q6k_base = OpIAdd %uint %weight_row %weight_q6k_offset
+%weight_q6k_group_raw = OpShiftRightLogical %uint %weight_col %u5
+%weight_q6k_group = OpBitwiseAnd %uint %weight_q6k_group_raw %u7
+%weight_q6k_lane = OpBitwiseAnd %uint %weight_col %u31
+%weight_q6k_value = OpFunctionCall %float %unpack_q6 %weight_q6k_base %weight_q6k_group %weight_q6k_lane
+    OpBranch %weight_complete
+%weight_unknown = OpLabel
+    OpBranch %weight_complete
+%weight_complete = OpLabel
+%weight_value = OpPhi %float %weight_fp32 %weight_f32 %weight_fp16 %weight_f16 %weight_bfloat %weight_bf16 %weight_q4_result %weight_q4 %weight_q8_result %weight_q8 %weight_q4k_value %weight_q4k %weight_q5k_value %weight_q5k %weight_q6k_value %weight_q6k %fzero %weight_unknown
+    OpReturnValue %weight_value
+    OpFunctionEnd
+
+; Escopos uniformes em cada grupo. A última barreira protege a releitura.
+%reduce_float = OpFunction %float Inline %sig4
+%reduce_float_x = OpFunctionParameter %float
+%reduce_float_max = OpFunctionParameter %bool
+%reduce_float_entry = OpLabel
+%reduce_float_lane = OpLoad %uint %lane_id
+%reduce_float_mine = OpAccessChain %ptr_shared_word %shared %reduce_float_lane
+%reduce_float_x_bits = OpBitcast %uint %reduce_float_x
+    OpStore %reduce_float_mine %reduce_float_x_bits
+    OpControlBarrier %u2 %u2 %u328
+    OpBranch %reduce_float_loop
+%reduce_float_loop = OpLabel
+%reduce_float_step = OpPhi %uint %u16 %reduce_float_entry %reduce_float_next %reduce_float_advance
+%reduce_float_more = OpULessThan %bool %u0 %reduce_float_step
+    OpLoopMerge %reduce_float_done %reduce_float_advance None
+    OpBranchConditional %reduce_float_more %reduce_float_round %reduce_float_done
+%reduce_float_round = OpLabel
+%reduce_float_active = OpULessThan %bool %reduce_float_lane %reduce_float_step
+    OpSelectionMerge %reduce_float_round_end None
+    OpBranchConditional %reduce_float_active %reduce_float_pair %reduce_float_round_end
+%reduce_float_pair = OpLabel
+%reduce_float_partner = OpIAdd %uint %reduce_float_lane %reduce_float_step
+%reduce_float_y_ptr = OpAccessChain %ptr_shared_word %shared %reduce_float_partner
+%reduce_float_y_bits = OpLoad %uint %reduce_float_y_ptr
+%reduce_float_y = OpBitcast %float %reduce_float_y_bits
+%reduce_float_w_bits = OpLoad %uint %reduce_float_mine
+%reduce_float_w = OpBitcast %float %reduce_float_w_bits
+%reduce_float_maximum = OpExtInst %float %glsl FMax %reduce_float_w %reduce_float_y
+%reduce_float_sum = OpFAdd %float %reduce_float_w %reduce_float_y
+%reduce_float_value = OpSelect %float %reduce_float_max %reduce_float_maximum %reduce_float_sum
+%reduce_float_bits = OpBitcast %uint %reduce_float_value
+    OpStore %reduce_float_mine %reduce_float_bits
+    OpBranch %reduce_float_round_end
+%reduce_float_round_end = OpLabel
+    OpControlBarrier %u2 %u2 %u328
+    OpBranch %reduce_float_advance
+%reduce_float_advance = OpLabel
+%reduce_float_next = OpShiftRightLogical %uint %reduce_float_step %u1
+    OpBranch %reduce_float_loop
+%reduce_float_done = OpLabel
+%reduce_float_rptr = OpAccessChain %ptr_shared_word %shared %u0
+%reduce_float_result_bits = OpLoad %uint %reduce_float_rptr
+%reduce_float_result = OpBitcast %float %reduce_float_result_bits
+    OpControlBarrier %u2 %u2 %u328
+    OpReturnValue %reduce_float_result
+    OpFunctionEnd
+
+%finite = OpFunction %void Inline %sig5
+%finite_value = OpFunctionParameter %float
+%finite_entry = OpLabel
+%finite_nan = OpIsNan %bool %finite_value
+%finite_inf = OpIsInf %bool %finite_value
+%finite_bad = OpLogicalOr %bool %finite_nan %finite_inf
+    OpSelectionMerge %finite_done None
+    OpBranchConditional %finite_bad %finite_bad_value %finite_done
+%finite_bad_value = OpLabel
+%finite_status = OpAccessChain %ptr_word %state %u0 %u0
+%finite_written = OpAtomicOr %uint %finite_status %u1 %u0 %u1
+    OpBranch %finite_done
+%finite_done = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+%group_row = OpFunction %uint Inline %sig6
+%group_row_entry = OpLabel
+%group_row_group = OpLoad %vec3 %group_id
+%group_row_grid = OpLoad %vec3 %groups
+%group_row_x = OpCompositeExtract %uint %group_row_group 0
+%group_row_z = OpCompositeExtract %uint %group_row_group 2
+%group_row_width = OpCompositeExtract %uint %group_row_grid 0
+%group_row_plane = OpIMul %uint %group_row_z %group_row_width
+%group_row_linear = OpIAdd %uint %group_row_x %group_row_plane
+    OpReturnValue %group_row_linear
+    OpFunctionEnd
+
+%position = OpFunction %uint Inline %sig6
+%position_entry = OpLabel
+%position_ptr = OpAccessChain %ptr_word %state %u0 %u3
+%position_pos = OpLoad %uint %position_ptr
+    OpReturnValue %position_pos
+    OpFunctionEnd
+
+; A faixa que contém o ID copia o embedding e reinicializa o status.
+%embed = OpFunction %void Inline %sig7
+%embed_entry = OpLabel
+%embed_group = OpFunctionCall %uint %group_row
+%embed_start = OpShiftLeftLogical %uint %embed_group %u5
+%embed_lane = OpLoad %uint %lane_id
+%embed_index = OpIAdd %uint %embed_start %embed_lane
+%embed_size_p = OpAccessChain %ptr_push_word %params %u6
+%embed_size = OpLoad %uint %embed_size_p
+%embed_token_ptr = OpAccessChain %ptr_word %state %u0 %u2
+%embed_token = OpLoad %uint %embed_token_ptr
+%embed_first_row_p = OpAccessChain %ptr_push_word %params %u4
+%embed_first_row = OpLoad %uint %embed_first_row_p
+%embed_local_row = OpISub %uint %embed_token %embed_first_row
+%embed_rows_p = OpAccessChain %ptr_push_word %params %u5
+%embed_rows = OpLoad %uint %embed_rows_p
+%embed_has_row = OpULessThan %bool %embed_local_row %embed_rows
+%embed_has_col = OpULessThan %bool %embed_index %embed_size
+%embed_in_range = OpLogicalAnd %bool %embed_has_row %embed_has_col
+    OpSelectionMerge %embed_done None
+    OpBranchConditional %embed_in_range %embed_valid %embed_done
+%embed_valid = OpLabel
+%embed_first = OpIEqual %bool %embed_index %u0
+    OpSelectionMerge %embed_read None
+    OpBranchConditional %embed_first %embed_reset %embed_read
+%embed_reset = OpLabel
+%embed_status = OpAccessChain %ptr_word %state %u0 %u0
+    OpStore %embed_status %u0
+%embed_id = OpAccessChain %ptr_word %state %u0 %u1
+    OpStore %embed_id %u0
+    OpBranch %embed_read
+%embed_read = OpLabel
+%embed_base_p = OpAccessChain %ptr_push_word %params %u3
+%embed_base = OpLoad %uint %embed_base_p
+%embed_pitch_p = OpAccessChain %ptr_push_word %params %u8
+%embed_pitch = OpLoad %uint %embed_pitch_p
+%embed_row_off = OpIMul %uint %embed_local_row %embed_pitch
+%embed_row = OpIAdd %uint %embed_base %embed_row_off
+%embed_type_p = OpAccessChain %ptr_push_word %params %u9
+%embed_type = OpLoad %uint %embed_type_p
+%embed_embedding = OpFunctionCall %float %weight %embed_row %embed_index %embed_type
+%embed_out_base_p = OpAccessChain %ptr_push_word %params %u1
+%embed_out_base = OpLoad %uint %embed_out_base_p
+%embed_dst = OpIAdd %uint %embed_out_base %embed_index
+%embed_out_addr = OpAccessChain %ptr_word %state %u0 %embed_dst
+%embed_out_bits = OpBitcast %uint %embed_embedding
+    OpStore %embed_out_addr %embed_out_bits
+    OpBranch %embed_done
+%embed_done = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+; As projeções e a normalização podem gravar no cache ou no trabalho.
+%store_word = OpFunction %void Inline %store_sig
+%store_index = OpFunctionParameter %uint
+%store_bits = OpFunctionParameter %uint
+%store_to_cache = OpFunctionParameter %bool
+%store_entry = OpLabel
+    OpSelectionMerge %store_done None
+    OpBranchConditional %store_to_cache %store_cache %store_work
+%store_cache = OpLabel
+%store_cache_word = OpAccessChain %ptr_word %cache %u0 %store_index
+    OpStore %store_cache_word %store_bits
+    OpBranch %store_done
+%store_work = OpLabel
+%store_work_word = OpAccessChain %ptr_word %state %u0 %store_index
+    OpStore %store_work_word %store_bits
+    OpBranch %store_done
+%store_done = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+; Um grupo por linha da projeção. As ativações permanecem no dispositivo.
+%project = OpFunction %void Inline %sig7
+%project_entry = OpLabel
+%project_row = OpFunctionCall %uint %group_row
+%project_rows_p = OpAccessChain %ptr_push_word %params %u5
+%project_rows = OpLoad %uint %project_rows_p
+%project_in_range = OpULessThan %bool %project_row %project_rows
+    OpSelectionMerge %project_done None
+    OpBranchConditional %project_in_range %project_valid %project_done
+%project_valid = OpLabel
+%project_lane = OpLoad %uint %lane_id
+%project_cols_p = OpAccessChain %ptr_push_word %params %u6
+%project_cols = OpLoad %uint %project_cols_p
+%project_src_p = OpAccessChain %ptr_push_word %params %u2
+%project_src = OpLoad %uint %project_src_p
+%project_matrix_p = OpAccessChain %ptr_push_word %params %u3
+%project_matrix = OpLoad %uint %project_matrix_p
+%project_pitch_p = OpAccessChain %ptr_push_word %params %u8
+%project_pitch = OpLoad %uint %project_pitch_p
+%project_row_offset = OpIMul %uint %project_row %project_pitch
+%project_row_address = OpIAdd %uint %project_matrix %project_row_offset
+%project_type_p = OpAccessChain %ptr_push_word %params %u9
+%project_type = OpLoad %uint %project_type_p
+    OpBranch %project_loop
+%project_loop = OpLabel
+%project_col = OpPhi %uint %project_lane %project_valid %project_col_next %project_next
+%project_acc = OpPhi %float %fzero %project_valid %project_sum %project_next
+%project_within = OpULessThan %bool %project_col %project_cols
+    OpLoopMerge %project_reduce %project_next None
+    OpBranchConditional %project_within %project_element %project_reduce
+%project_element = OpLabel
+%project_w = OpFunctionCall %float %weight %project_row_address %project_col %project_type
+%project_aidx = OpIAdd %uint %project_src %project_col
+%project_x_addr = OpAccessChain %ptr_word %state %u0 %project_aidx
+%project_x_bits = OpLoad %uint %project_x_addr
+%project_x = OpBitcast %float %project_x_bits
+%project_product = OpFMul %float %project_w %project_x
+%project_sum = OpFAdd %float %project_acc %project_product
+    OpBranch %project_next
+%project_next = OpLabel
+%project_col_next = OpIAdd %uint %project_col %u32
+    OpBranch %project_loop
+%project_reduce = OpLabel
+%project_dot = OpFunctionCall %float %reduce_float %project_acc %false
+%project_first = OpIEqual %bool %project_lane %u0
+    OpSelectionMerge %project_valid_done None
+    OpBranchConditional %project_first %project_publish %project_valid_done
+%project_publish = OpLabel
+%project_cache_stride_p = OpAccessChain %ptr_push_word %params %u10
+%project_cache_stride = OpLoad %uint %project_cache_stride_p
+%project_out_p = OpAccessChain %ptr_push_word %params %u1
+%project_out = OpLoad %uint %project_out_p
+%project_pos = OpFunctionCall %uint %position
+%project_shift = OpIMul %uint %project_cache_stride %project_pos
+%project_start = OpIAdd %uint %project_out %project_shift
+%project_out_idx = OpIAdd %uint %project_start %project_row
+%project_out_check = OpFunctionCall %void %finite %project_dot
+%project_out_bits = OpBitcast %uint %project_dot
+%project_to_cache = OpINotEqual %bool %project_cache_stride %u0
+%project_store = OpFunctionCall %void %store_word %project_out_idx %project_out_bits %project_to_cache
+    OpBranch %project_valid_done
+%project_valid_done = OpLabel
+    OpBranch %project_done
+%project_done = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+; Normalização RMS por grupo. Em Q e K, o mesmo despacho aplica RoPE.
+%normalize = OpFunction %void Inline %sig7
+%normalize_entry = OpLabel
+%normalize_head = OpFunctionCall %uint %group_row
+%normalize_n_p = OpAccessChain %ptr_push_word %params %u5
+%normalize_n = OpLoad %uint %normalize_n_p
+%normalize_lane = OpLoad %uint %lane_id
+%normalize_head_off = OpIMul %uint %normalize_head %normalize_n
+%normalize_source_p = OpAccessChain %ptr_push_word %params %u2
+%normalize_source = OpLoad %uint %normalize_source_p
+%normalize_src = OpIAdd %uint %normalize_source %normalize_head_off
+%normalize_scale_p = OpAccessChain %ptr_push_word %params %u3
+%normalize_scale = OpLoad %uint %normalize_scale_p
+%normalize_output_p = OpAccessChain %ptr_push_word %params %u1
+%normalize_output = OpLoad %uint %normalize_output_p
+%normalize_dst_head = OpIAdd %uint %normalize_output %normalize_head_off
+%normalize_cache_stride_p = OpAccessChain %ptr_push_word %params %u10
+%normalize_cache_stride = OpLoad %uint %normalize_cache_stride_p
+%normalize_to_cache = OpINotEqual %bool %normalize_cache_stride %u0
+%normalize_pos = OpFunctionCall %uint %position
+%normalize_dst_pos = OpIMul %uint %normalize_cache_stride %normalize_pos
+%normalize_dst = OpIAdd %uint %normalize_dst_head %normalize_dst_pos
+    OpBranch %normalize_squares
+%normalize_squares = OpLabel
+%normalize_i = OpPhi %uint %normalize_lane %normalize_entry %normalize_i_next %normalize_sq_next
+%normalize_sum = OpPhi %float %fzero %normalize_entry %normalize_sum_next %normalize_sq_next
+%normalize_in_square = OpULessThan %bool %normalize_i %normalize_n
+    OpLoopMerge %normalize_factor %normalize_sq_next None
+    OpBranchConditional %normalize_in_square %normalize_square %normalize_factor
+%normalize_square = OpLabel
+%normalize_xi = OpIAdd %uint %normalize_src %normalize_i
+%normalize_x_addr = OpAccessChain %ptr_word %state %u0 %normalize_xi
+%normalize_x_bits = OpLoad %uint %normalize_x_addr
+%normalize_x = OpBitcast %float %normalize_x_bits
+%normalize_x2 = OpFMul %float %normalize_x %normalize_x
+%normalize_sum_next = OpFAdd %float %normalize_sum %normalize_x2
+    OpBranch %normalize_sq_next
+%normalize_sq_next = OpLabel
+%normalize_i_next = OpIAdd %uint %normalize_i %u32
+    OpBranch %normalize_squares
+%normalize_factor = OpLabel
+%normalize_total = OpFunctionCall %float %reduce_float %normalize_sum %false
+%normalize_count = OpConvertUToF %float %normalize_n
+%normalize_mean = OpFDiv %float %normalize_total %normalize_count
+%normalize_epsilon_bits_p = OpAccessChain %ptr_push_word %params %u7
+%normalize_epsilon_bits = OpLoad %uint %normalize_epsilon_bits_p
+%normalize_epsilon = OpBitcast %float %normalize_epsilon_bits
+%normalize_variance = OpFAdd %float %normalize_mean %normalize_epsilon
+%normalize_check = OpFunctionCall %void %finite %normalize_variance
+%normalize_inv = OpExtInst %float %glsl InverseSqrt %normalize_variance
+%normalize_rope_p = OpAccessChain %ptr_push_word %params %u8
+%normalize_rope = OpLoad %uint %normalize_rope_p
+%normalize_with_rope = OpINotEqual %bool %normalize_rope %u0
+%normalize_half = OpShiftRightLogical %uint %normalize_n %u1
+%normalize_limit = OpSelect %uint %normalize_with_rope %normalize_half %normalize_n
+    OpBranch %normalize_values
+%normalize_values = OpLabel
+%normalize_j = OpPhi %uint %normalize_lane %normalize_factor %normalize_j_next %normalize_advance
+%normalize_in_values = OpULessThan %bool %normalize_j %normalize_limit
+    OpLoopMerge %normalize_done %normalize_advance None
+    OpBranchConditional %normalize_in_values %normalize_value %normalize_done
+%normalize_value = OpLabel
+%normalize_lo_data = OpIAdd %uint %normalize_src %normalize_j
+%normalize_lo_sample_addr = OpAccessChain %ptr_word %state %u0 %normalize_lo_data
+%normalize_lo_sample_bits = OpLoad %uint %normalize_lo_sample_addr
+%normalize_lo_sample = OpBitcast %float %normalize_lo_sample_bits
+%normalize_lo_bytes = OpShiftLeftLogical %uint %normalize_j %u2
+%normalize_lo_gamma = OpIAdd %uint %normalize_scale %normalize_lo_bytes
+%normalize_lo_scale = OpFunctionCall %uint %weight_word %normalize_lo_gamma
+%normalize_lo_fp = OpBitcast %float %normalize_lo_scale
+%normalize_lo_unit = OpFMul %float %normalize_lo_sample %normalize_inv
+%normalize_lo_norm = OpFMul %float %normalize_lo_unit %normalize_lo_fp
+%normalize_lo_index = OpIAdd %uint %normalize_dst %normalize_j
+    OpSelectionMerge %normalize_value_done None
+    OpBranchConditional %normalize_with_rope %normalize_rotate %normalize_normal
+%normalize_normal = OpLabel
+%normalize_normalized_check = OpFunctionCall %void %finite %normalize_lo_norm
+%normalize_normalized_addr = OpAccessChain %ptr_word %state %u0 %normalize_lo_index
+%normalize_normalized_bits = OpBitcast %uint %normalize_lo_norm
+    OpStore %normalize_normalized_addr %normalize_normalized_bits
+    OpBranch %normalize_value_done
+%normalize_rotate = OpLabel
+%normalize_hi_element = OpIAdd %uint %normalize_j %normalize_half
+%normalize_hi_data = OpIAdd %uint %normalize_src %normalize_hi_element
+%normalize_hi_sample_addr = OpAccessChain %ptr_word %state %u0 %normalize_hi_data
+%normalize_hi_sample_bits = OpLoad %uint %normalize_hi_sample_addr
+%normalize_hi_sample = OpBitcast %float %normalize_hi_sample_bits
+%normalize_hi_bytes = OpShiftLeftLogical %uint %normalize_hi_element %u2
+%normalize_hi_gamma = OpIAdd %uint %normalize_scale %normalize_hi_bytes
+%normalize_hi_scale = OpFunctionCall %uint %weight_word %normalize_hi_gamma
+%normalize_hi_fp = OpBitcast %float %normalize_hi_scale
+%normalize_hi_unit = OpFMul %float %normalize_hi_sample %normalize_inv
+%normalize_hi_norm = OpFMul %float %normalize_hi_unit %normalize_hi_fp
+%normalize_rotary_index = OpConvertUToF %float %normalize_j
+%normalize_negative = OpFNegate %float %normalize_rotary_index
+%normalize_rotary_size = OpConvertUToF %float %normalize_half
+%normalize_theta_exp = OpFDiv %float %normalize_negative %normalize_rotary_size
+%normalize_theta_bits_p = OpAccessChain %ptr_push_word %params %u9
+%normalize_theta_bits = OpLoad %uint %normalize_theta_bits_p
+%normalize_theta = OpBitcast %float %normalize_theta_bits
+%normalize_unit = OpExtInst %float %glsl Pow %normalize_theta %normalize_theta_exp
+%normalize_token_position = OpFunctionCall %uint %position
+%normalize_token_pos = OpConvertUToF %float %normalize_token_position
+%normalize_angle = OpFMul %float %normalize_unit %normalize_token_pos
+%normalize_sine = OpExtInst %float %glsl Sin %normalize_angle
+%normalize_cosine = OpExtInst %float %glsl Cos %normalize_angle
+%normalize_ac = OpFMul %float %normalize_lo_norm %normalize_cosine
+%normalize_bs = OpFMul %float %normalize_hi_norm %normalize_sine
+%normalize_rotated_a = OpFSub %float %normalize_ac %normalize_bs
+%normalize_as = OpFMul %float %normalize_lo_norm %normalize_sine
+%normalize_bc = OpFMul %float %normalize_hi_norm %normalize_cosine
+%normalize_rotated_b = OpFAdd %float %normalize_as %normalize_bc
+%normalize_lower_check = OpFunctionCall %void %finite %normalize_rotated_a
+%normalize_lower_bits = OpBitcast %uint %normalize_rotated_a
+%normalize_store_lo = OpFunctionCall %void %store_word %normalize_lo_index %normalize_lower_bits %normalize_to_cache
+%normalize_hi_index = OpIAdd %uint %normalize_dst %normalize_hi_element
+%normalize_upper_check = OpFunctionCall %void %finite %normalize_rotated_b
+%normalize_upper_bits = OpBitcast %uint %normalize_rotated_b
+%normalize_store_hi = OpFunctionCall %void %store_word %normalize_hi_index %normalize_upper_bits %normalize_to_cache
+    OpBranch %normalize_value_done
+%normalize_value_done = OpLabel
+    OpBranch %normalize_advance
+%normalize_advance = OpLabel
+%normalize_j_next = OpIAdd %uint %normalize_j %u32
+    OpBranch %normalize_values
+%normalize_done = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+; Um grupo por par (cabeça de consulta, posição causal).
+%scores = OpFunction %void Inline %sig8
+%scores_tiled = OpFunctionParameter %bool
+%scores_entry = OpLabel
+%scores_pos = OpFunctionCall %uint %position
+%scores_row = OpFunctionCall %uint %group_row
+%scores_page_p = OpAccessChain %ptr_push_word %params %u4
+%scores_page = OpLoad %uint %scores_page_p
+%scores_global = OpIAdd %uint %scores_page %scores_row
+%scores_causal = OpULessThanEqual %bool %scores_global %scores_pos
+%scores_limit_p = OpAccessChain %ptr_push_word %params %u11
+%scores_limit = OpLoad %uint %scores_limit_p
+%scores_in_page = OpULessThan %bool %scores_row %scores_limit
+%scores_in_range = OpLogicalAnd %bool %scores_causal %scores_in_page
+    OpSelectionMerge %scores_done None
+    OpBranchConditional %scores_in_range %scores_valid %scores_done
+%scores_valid = OpLabel
+%scores_wg = OpLoad %vec3 %group_id
+%scores_head = OpCompositeExtract %uint %scores_wg 1
+%scores_dim_p = OpAccessChain %ptr_push_word %params %u5
+%scores_dim = OpLoad %uint %scores_dim_p
+%scores_heads_per_kv_p = OpAccessChain %ptr_push_word %params %u7
+%scores_heads_per_kv = OpLoad %uint %scores_heads_per_kv_p
+%scores_kv_head = OpUDiv %uint %scores_head %scores_heads_per_kv
+%scores_queries_p = OpAccessChain %ptr_push_word %params %u2
+%scores_queries = OpLoad %uint %scores_queries_p
+%scores_q_offset = OpIMul %uint %scores_head %scores_dim
+%scores_q_base = OpIAdd %uint %scores_queries %scores_q_offset
+%scores_keys_p = OpAccessChain %ptr_push_word %params %u3
+%scores_keys = OpLoad %uint %scores_keys_p
+%scores_kv_dim_p = OpAccessChain %ptr_push_word %params %u9
+%scores_kv_dim = OpLoad %uint %scores_kv_dim_p
+%scores_local_p = OpAccessChain %ptr_push_word %params %u6
+%scores_local_arg = OpLoad %uint %scores_local_p
+%scores_local = OpSelect %uint %scores_tiled %scores_local_arg %u0
+%scores_k_pos = OpIAdd %uint %scores_row %scores_local
+%scores_k_token = OpIMul %uint %scores_k_pos %scores_kv_dim
+%scores_k_row = OpIAdd %uint %scores_keys %scores_k_token
+%scores_k_head = OpIMul %uint %scores_kv_head %scores_dim
+%scores_k_base = OpIAdd %uint %scores_k_row %scores_k_head
+%scores_lane = OpLoad %uint %lane_id
+    OpBranch %scores_loop
+%scores_loop = OpLabel
+%scores_i = OpPhi %uint %scores_lane %scores_valid %scores_next_i %scores_next
+%scores_acc = OpPhi %float %fzero %scores_valid %scores_total %scores_next
+%scores_has = OpULessThan %bool %scores_i %scores_dim
+    OpLoopMerge %scores_dot %scores_next None
+    OpBranchConditional %scores_has %scores_step %scores_dot
+%scores_step = OpLabel
+%scores_q_index = OpIAdd %uint %scores_q_base %scores_i
+%scores_q_addr = OpAccessChain %ptr_word %state %u0 %scores_q_index
+%scores_q_bits = OpLoad %uint %scores_q_addr
+%scores_q = OpBitcast %float %scores_q_bits
+%scores_k_index = OpIAdd %uint %scores_k_base %scores_i
+%scores_k_addr = OpAccessChain %ptr_word %cache %u0 %scores_k_index
+%scores_k_bits = OpLoad %uint %scores_k_addr
+%scores_k = OpBitcast %float %scores_k_bits
+%scores_prod = OpFMul %float %scores_q %scores_k
+%scores_total = OpFAdd %float %scores_acc %scores_prod
+    OpBranch %scores_next
+%scores_next = OpLabel
+%scores_next_i = OpIAdd %uint %scores_i %u32
+    OpBranch %scores_loop
+%scores_dot = OpLabel
+%scores_inner_product = OpFunctionCall %float %reduce_float %scores_acc %false
+%scores_first = OpIEqual %bool %scores_lane %u0
+    OpSelectionMerge %scores_valid_done None
+    OpBranchConditional %scores_first %scores_write %scores_valid_done
+%scores_write = OpLabel
+%scores_head_width = OpConvertUToF %float %scores_dim
+%scores_attention_scale = OpExtInst %float %glsl InverseSqrt %scores_head_width
+%scores_value = OpFMul %float %scores_inner_product %scores_attention_scale
+%scores_out_base_p = OpAccessChain %ptr_push_word %params %u1
+%scores_out_base = OpLoad %uint %scores_out_base_p
+%scores_capacity_p = OpAccessChain %ptr_push_word %params %u8
+%scores_capacity = OpLoad %uint %scores_capacity_p
+%scores_head_offset = OpIMul %uint %scores_head %scores_capacity
+%scores_score_row = OpSelect %uint %scores_tiled %scores_row %scores_global
+%scores_offset = OpIAdd %uint %scores_score_row %scores_head_offset
+%scores_dst = OpIAdd %uint %scores_out_base %scores_offset
+%scores_out_check = OpFunctionCall %void %finite %scores_value
+%scores_out_addr = OpAccessChain %ptr_word %state %u0 %scores_dst
+%scores_out_bits = OpBitcast %uint %scores_value
+    OpStore %scores_out_addr %scores_out_bits
+    OpBranch %scores_valid_done
+%scores_valid_done = OpLabel
+    OpBranch %scores_done
+%scores_done = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+; Maior pontuação do trecho causal em cada cabeça.
+%score_peak = OpFunction %float Inline %softmax_sig
+%peak_base = OpFunctionParameter %uint
+%peak_positions = OpFunctionParameter %uint
+%peak_entry = OpLabel
+%peak_lane = OpLoad %uint %lane_id
+    OpBranch %attend_max_loop
+%attend_max_loop = OpLabel
+%attend_max_i = OpPhi %uint %peak_lane %peak_entry %attend_max_next %attend_max_advance
+%attend_max_acc = OpPhi %float %lowest %peak_entry %attend_local_best %attend_max_advance
+%attend_max_in = OpULessThan %bool %attend_max_i %peak_positions
+    OpLoopMerge %attend_max_reduce %attend_max_advance None
+    OpBranchConditional %attend_max_in %attend_max_scan %attend_max_reduce
+%attend_max_scan = OpLabel
+%attend_max_at = OpIAdd %uint %peak_base %attend_max_i
+%attend_max_read_addr = OpAccessChain %ptr_word %state %u0 %attend_max_at
+%attend_max_read_bits = OpLoad %uint %attend_max_read_addr
+%attend_max_read = OpBitcast %float %attend_max_read_bits
+%attend_local_best = OpExtInst %float %glsl FMax %attend_max_acc %attend_max_read
+    OpBranch %attend_max_advance
+%attend_max_advance = OpLabel
+%attend_max_next = OpIAdd %uint %attend_max_i %u32
+    OpBranch %attend_max_loop
+%attend_max_reduce = OpLabel
+%attend_peak = OpFunctionCall %float %reduce_float %attend_max_acc %true
+    OpReturnValue %attend_peak
+    OpFunctionEnd
+
+; Substitui as pontuações por exp(s - máximo) e devolve a soma.
+%score_exp_sum = OpFunction %float Inline %exp_sum_sig
+%exp_sum_base = OpFunctionParameter %uint
+%exp_sum_positions = OpFunctionParameter %uint
+%exp_sum_peak = OpFunctionParameter %float
+%exp_sum_entry = OpLabel
+%exp_sum_lane = OpLoad %uint %lane_id
+    OpBranch %attend_sum_loop
+%attend_sum_loop = OpLabel
+%attend_sum_i = OpPhi %uint %exp_sum_lane %exp_sum_entry %attend_sum_next %attend_sum_advance
+%attend_sum_acc = OpPhi %float %fzero %exp_sum_entry %attend_sum_local %attend_sum_advance
+%attend_sum_in = OpULessThan %bool %attend_sum_i %exp_sum_positions
+    OpLoopMerge %attend_sum_reduce %attend_sum_advance None
+    OpBranchConditional %attend_sum_in %attend_sum_scan %attend_sum_reduce
+%attend_sum_scan = OpLabel
+%attend_s_at = OpIAdd %uint %exp_sum_base %attend_sum_i
+%attend_s_read_addr = OpAccessChain %ptr_word %state %u0 %attend_s_at
+%attend_s_read_bits = OpLoad %uint %attend_s_read_addr
+%attend_s_read = OpBitcast %float %attend_s_read_bits
+%attend_shifted = OpFSub %float %attend_s_read %exp_sum_peak
+%attend_unnormalized = OpExtInst %float %glsl Exp %attend_shifted
+%attend_prob_addr = OpAccessChain %ptr_word %state %u0 %attend_s_at
+%attend_prob_bits = OpBitcast %uint %attend_unnormalized
+    OpStore %attend_prob_addr %attend_prob_bits
+%attend_sum_local = OpFAdd %float %attend_sum_acc %attend_unnormalized
+    OpBranch %attend_sum_advance
+%attend_sum_advance = OpLabel
+%attend_sum_next = OpIAdd %uint %attend_sum_i %u32
+    OpBranch %attend_sum_loop
+%attend_sum_reduce = OpLabel
+%attend_denominator = OpFunctionCall %float %reduce_float %attend_sum_acc %false
+    OpReturnValue %attend_denominator
+    OpFunctionEnd
+
+; Normaliza o histórico causal de uma cabeça.
+%softmax = OpFunction %float Inline %softmax_sig
+%softmax_base = OpFunctionParameter %uint
+%softmax_positions = OpFunctionParameter %uint
+%softmax_entry = OpLabel
+%softmax_peak = OpFunctionCall %float %score_peak %softmax_base %softmax_positions
+%softmax_sum = OpFunctionCall %float %score_exp_sum %softmax_base %softmax_positions %softmax_peak
+    OpReturnValue %softmax_sum
+    OpFunctionEnd
+
+; Guarda o denominador de cada cabeça para combinar V faixa por faixa.
+%softmax_pass = OpFunction %void Inline %sig7
+%softmax_pass_entry = OpLabel
+%softmax_pass_head = OpFunctionCall %uint %group_row
+%softmax_pass_heads_p = OpAccessChain %ptr_push_word %params %u10
+%softmax_pass_heads = OpLoad %uint %softmax_pass_heads_p
+%softmax_pass_valid = OpULessThan %bool %softmax_pass_head %softmax_pass_heads
+    OpSelectionMerge %softmax_pass_return None
+    OpBranchConditional %softmax_pass_valid %softmax_pass_active %softmax_pass_return
+%softmax_pass_active = OpLabel
+%softmax_pass_pos = OpFunctionCall %uint %position
+%softmax_pass_positions = OpIAdd %uint %softmax_pass_pos %u1
+%softmax_pass_cap_p = OpAccessChain %ptr_push_word %params %u8
+%softmax_pass_cap = OpLoad %uint %softmax_pass_cap_p
+%softmax_pass_scores_p = OpAccessChain %ptr_push_word %params %u2
+%softmax_pass_scores = OpLoad %uint %softmax_pass_scores_p
+%softmax_pass_offset = OpIMul %uint %softmax_pass_head %softmax_pass_cap
+%softmax_pass_base = OpIAdd %uint %softmax_pass_scores %softmax_pass_offset
+%softmax_pass_sum = OpFunctionCall %float %softmax %softmax_pass_base %softmax_pass_positions
+%softmax_pass_lane = OpLoad %uint %lane_id
+%softmax_pass_first = OpIEqual %bool %softmax_pass_lane %u0
+    OpSelectionMerge %softmax_pass_done None
+    OpBranchConditional %softmax_pass_first %softmax_pass_write %softmax_pass_done
+%softmax_pass_write = OpLabel
+%softmax_pass_dst_p = OpAccessChain %ptr_push_word %params %u6
+%softmax_pass_dst = OpLoad %uint %softmax_pass_dst_p
+%softmax_pass_at = OpIAdd %uint %softmax_pass_dst %softmax_pass_head
+%softmax_pass_ptr = OpAccessChain %ptr_word %state %u0 %softmax_pass_at
+%softmax_pass_bits = OpBitcast %uint %softmax_pass_sum
+    OpStore %softmax_pass_ptr %softmax_pass_bits
+    OpBranch %softmax_pass_done
+%softmax_pass_done = OpLabel
+    OpBranch %softmax_pass_return
+%softmax_pass_return = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+; Atenção causal. O modo repartido preserva a ordem das somas ao
+; continuar cada acumulador com o resultado da faixa anterior.
+%attend = OpFunction %void Inline %sig8
+%attend_paged = OpFunctionParameter %bool
+%attend_entry = OpLabel
+%attend_head = OpFunctionCall %uint %group_row
+%attend_pos = OpFunctionCall %uint %position
+%attend_start_p = OpAccessChain %ptr_push_word %params %u4
+%attend_start = OpLoad %uint %attend_start_p
+%attend_causal = OpULessThanEqual %bool %attend_start %attend_pos
+%attend_heads_p = OpAccessChain %ptr_push_word %params %u10
+%attend_heads = OpLoad %uint %attend_heads_p
+%attend_valid_head = OpULessThan %bool %attend_head %attend_heads
+%attend_active = OpLogicalAnd %bool %attend_causal %attend_valid_head
+    OpSelectionMerge %attend_done None
+    OpBranchConditional %attend_active %attend_active_page %attend_done
+%attend_active_page = OpLabel
+%attend_positions = OpIAdd %uint %attend_pos %u1
+%attend_remaining = OpISub %uint %attend_positions %attend_start
+%attend_limit_p = OpAccessChain %ptr_push_word %params %u11
+%attend_limit = OpLoad %uint %attend_limit_p
+%attend_page_count = OpExtInst %uint %glsl UMin %attend_remaining %attend_limit
+%attend_dim_p = OpAccessChain %ptr_push_word %params %u5
+%attend_dim = OpLoad %uint %attend_dim_p
+%attend_lane = OpLoad %uint %lane_id
+%attend_scores_p = OpAccessChain %ptr_push_word %params %u2
+%attend_scores = OpLoad %uint %attend_scores_p
+%attend_positions_cap_p = OpAccessChain %ptr_push_word %params %u8
+%attend_positions_cap = OpLoad %uint %attend_positions_cap_p
+%attend_p_start = OpIMul %uint %attend_head %attend_positions_cap
+%attend_p_base = OpIAdd %uint %attend_scores %attend_p_start
+%attend_kv_dim_p = OpAccessChain %ptr_push_word %params %u9
+%attend_kv_dim = OpLoad %uint %attend_kv_dim_p
+%attend_values_p = OpAccessChain %ptr_push_word %params %u3
+%attend_values = OpLoad %uint %attend_values_p
+%attend_heads_per_kv_p = OpAccessChain %ptr_push_word %params %u7
+%attend_heads_per_kv = OpLoad %uint %attend_heads_per_kv_p
+%attend_kv_head = OpUDiv %uint %attend_head %attend_heads_per_kv
+%attend_voff = OpIMul %uint %attend_kv_head %attend_dim
+%attend_vbase = OpIAdd %uint %attend_values %attend_voff
+    OpSelectionMerge %attend_denominator_ready None
+    OpBranchConditional %attend_paged %attend_cached_denominator %attend_compute_denominator
+%attend_cached_denominator = OpLabel
+%attend_cached_base_p = OpAccessChain %ptr_push_word %params %u6
+%attend_cached_base = OpLoad %uint %attend_cached_base_p
+%attend_cached_index = OpIAdd %uint %attend_cached_base %attend_head
+%attend_cached_ptr = OpAccessChain %ptr_word %state %u0 %attend_cached_index
+%attend_cached_bits = OpLoad %uint %attend_cached_ptr
+%attend_cached_sum = OpBitcast %float %attend_cached_bits
+    OpBranch %attend_denominator_ready
+%attend_compute_denominator = OpLabel
+%attend_computed_sum = OpFunctionCall %float %softmax %attend_p_base %attend_positions
+    OpBranch %attend_denominator_ready
+%attend_denominator_ready = OpLabel
+%attend_sum = OpPhi %float %attend_cached_sum %attend_cached_denominator %attend_computed_sum %attend_compute_denominator
+%attend_page_scores = OpIAdd %uint %attend_p_base %attend_start
+%attend_first_page = OpIEqual %bool %attend_start %u0
+%attend_output_p = OpAccessChain %ptr_push_word %params %u1
+%attend_output = OpLoad %uint %attend_output_p
+%attend_output_offset = OpIMul %uint %attend_head %attend_dim
+%attend_output_head = OpIAdd %uint %attend_output %attend_output_offset
+    OpBranch %attend_out_loop
+%attend_out_loop = OpLabel
+%attend_col = OpPhi %uint %attend_lane %attend_denominator_ready %attend_col_next %attend_out_next
+%attend_out_in = OpULessThan %bool %attend_col %attend_dim
+    OpLoopMerge %attend_output_done %attend_out_next None
+    OpBranchConditional %attend_out_in %attend_inner %attend_output_done
+%attend_inner = OpLabel
+%attend_dst = OpIAdd %uint %attend_output_head %attend_col
+%attend_out_addr = OpAccessChain %ptr_word %state %u0 %attend_dst
+    OpSelectionMerge %attend_v_start None
+    OpBranchConditional %attend_first_page %attend_v_start %attend_previous_page
+%attend_previous_page = OpLabel
+%attend_previous_bits = OpLoad %uint %attend_out_addr
+%attend_previous = OpBitcast %float %attend_previous_bits
+    OpBranch %attend_v_start
+%attend_v_start = OpLabel
+%attend_seed = OpPhi %float %fzero %attend_inner %attend_previous %attend_previous_page
+    OpBranch %attend_v_loop
+%attend_v_loop = OpLabel
+%attend_v_token = OpPhi %uint %u0 %attend_v_start %attend_v_next %attend_v_advance
+%attend_v_acc = OpPhi %float %attend_seed %attend_v_start %attend_v_acc_next %attend_v_advance
+%attend_v_in = OpULessThan %bool %attend_v_token %attend_page_count
+    OpLoopMerge %attend_write %attend_v_advance None
+    OpBranchConditional %attend_v_in %attend_v_step %attend_write
+%attend_v_step = OpLabel
+%attend_p_at = OpIAdd %uint %attend_page_scores %attend_v_token
+%attend_softmax_addr = OpAccessChain %ptr_word %state %u0 %attend_p_at
+%attend_softmax_bits = OpLoad %uint %attend_softmax_addr
+%attend_softmax = OpBitcast %float %attend_softmax_bits
+%attend_prob_norm = OpFDiv %float %attend_softmax %attend_sum
+%attend_v_col = OpIAdd %uint %attend_vbase %attend_col
+%attend_v_position = OpIMul %uint %attend_v_token %attend_kv_dim
+%attend_v_at = OpIAdd %uint %attend_v_col %attend_v_position
+%attend_v_addr = OpAccessChain %ptr_word %cache %u0 %attend_v_at
+%attend_v_bits = OpLoad %uint %attend_v_addr
+%attend_v = OpBitcast %float %attend_v_bits
+%attend_v_weighted = OpFMul %float %attend_prob_norm %attend_v
+%attend_v_acc_next = OpFAdd %float %attend_v_acc %attend_v_weighted
+    OpBranch %attend_v_advance
+%attend_v_advance = OpLabel
+%attend_v_next = OpIAdd %uint %attend_v_token %u1
+    OpBranch %attend_v_loop
+%attend_write = OpLabel
+%attend_validate = OpFunctionCall %void %finite %attend_v_acc
+%attend_out_bits = OpBitcast %uint %attend_v_acc
+    OpStore %attend_out_addr %attend_out_bits
+    OpBranch %attend_out_next
+%attend_out_next = OpLabel
+%attend_col_next = OpIAdd %uint %attend_col %u32
+    OpBranch %attend_out_loop
+%attend_output_done = OpLabel
+    OpBranch %attend_done
+%attend_done = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+; Combina um bloco de atenção com o máximo, o denominador e o vetor
+; acumulados. O último bloco causal divide o numerador pelo denominador.
+%attend_tile = OpFunction %void Inline %sig7
+%tile_entry = OpLabel
+%tile_head = OpFunctionCall %uint %group_row
+%tile_pos = OpFunctionCall %uint %position
+%tile_start_p = OpAccessChain %ptr_push_word %params %u4
+%tile_start = OpLoad %uint %tile_start_p
+%tile_heads_p = OpAccessChain %ptr_push_word %params %u10
+%tile_heads = OpLoad %uint %tile_heads_p
+%tile_head_ok = OpULessThan %bool %tile_head %tile_heads
+%tile_causal = OpULessThanEqual %bool %tile_start %tile_pos
+%tile_active = OpLogicalAnd %bool %tile_head_ok %tile_causal
+    OpSelectionMerge %tile_done None
+    OpBranchConditional %tile_active %tile_compute %tile_done
+%tile_compute = OpLabel
+%tile_limit_p = OpAccessChain %ptr_push_word %params %u11
+%tile_limit = OpLoad %uint %tile_limit_p
+%tile_positions = OpIAdd %uint %tile_pos %u1
+%tile_remaining = OpISub %uint %tile_positions %tile_start
+%tile_count = OpExtInst %uint %glsl UMin %tile_remaining %tile_limit
+%tile_last = OpIEqual %bool %tile_count %tile_remaining
+%tile_first = OpIEqual %bool %tile_start %u0
+%tile_lane = OpLoad %uint %lane_id
+%tile_stats_p = OpAccessChain %ptr_push_word %params %u12
+%tile_stats = OpLoad %uint %tile_stats_p
+%tile_max_at = OpIAdd %uint %tile_stats %tile_head
+%tile_weight_at = OpIAdd %uint %tile_max_at %tile_heads
+%tile_max_ptr = OpAccessChain %ptr_word %state %u0 %tile_max_at
+%tile_weight_ptr = OpAccessChain %ptr_word %state %u0 %tile_weight_at
+    OpSelectionMerge %tile_previous_ready None
+    OpBranchConditional %tile_first %tile_previous_ready %tile_read_previous
+%tile_read_previous = OpLabel
+%tile_max_bits = OpLoad %uint %tile_max_ptr
+%tile_weight_bits = OpLoad %uint %tile_weight_ptr
+%tile_max_read = OpBitcast %float %tile_max_bits
+%tile_weight_read = OpBitcast %float %tile_weight_bits
+    OpBranch %tile_previous_ready
+%tile_previous_ready = OpLabel
+%tile_old_max = OpPhi %float %lowest %tile_compute %tile_max_read %tile_read_previous
+%tile_old_denominator = OpPhi %float %fzero %tile_compute %tile_weight_read %tile_read_previous
+%tile_scores_p = OpAccessChain %ptr_push_word %params %u2
+%tile_scores = OpLoad %uint %tile_scores_p
+%tile_stride_p = OpAccessChain %ptr_push_word %params %u8
+%tile_stride = OpLoad %uint %tile_stride_p
+%tile_score_offset = OpIMul %uint %tile_head %tile_stride
+%tile_score_base = OpIAdd %uint %tile_scores %tile_score_offset
+%tile_peak = OpFunctionCall %float %score_peak %tile_score_base %tile_count
+%tile_max = OpExtInst %float %glsl FMax %tile_old_max %tile_peak
+%tile_old_scale = OpFSub %float %tile_old_max %tile_max
+%tile_alpha = OpExtInst %float %glsl Exp %tile_old_scale
+%tile_weight_local = OpFunctionCall %float %score_exp_sum %tile_score_base %tile_count %tile_max
+%tile_old_weight = OpFMul %float %tile_alpha %tile_old_denominator
+%tile_weight = OpFAdd %float %tile_old_weight %tile_weight_local
+%tile_stats_lane = OpIEqual %bool %tile_lane %u0
+    OpSelectionMerge %tile_stats_ready None
+    OpBranchConditional %tile_stats_lane %tile_publish_stats %tile_stats_ready
+%tile_publish_stats = OpLabel
+%tile_max_new_bits = OpBitcast %uint %tile_max
+%tile_weight_new_bits = OpBitcast %uint %tile_weight
+    OpStore %tile_max_ptr %tile_max_new_bits
+    OpStore %tile_weight_ptr %tile_weight_new_bits
+    OpBranch %tile_stats_ready
+%tile_stats_ready = OpLabel
+%tile_dim_p = OpAccessChain %ptr_push_word %params %u5
+%tile_dim = OpLoad %uint %tile_dim_p
+%tile_local_p = OpAccessChain %ptr_push_word %params %u6
+%tile_local = OpLoad %uint %tile_local_p
+%tile_kv_dim_p = OpAccessChain %ptr_push_word %params %u9
+%tile_kv_dim = OpLoad %uint %tile_kv_dim_p
+%tile_values_p = OpAccessChain %ptr_push_word %params %u3
+%tile_values = OpLoad %uint %tile_values_p
+%tile_groups_p = OpAccessChain %ptr_push_word %params %u7
+%tile_groups = OpLoad %uint %tile_groups_p
+%tile_kv_head = OpUDiv %uint %tile_head %tile_groups
+%tile_kv_head_off = OpIMul %uint %tile_kv_head %tile_dim
+%tile_kv_local_off = OpIMul %uint %tile_local %tile_kv_dim
+%tile_v_head = OpIAdd %uint %tile_values %tile_kv_head_off
+%tile_v_base = OpIAdd %uint %tile_v_head %tile_kv_local_off
+%tile_dst_p = OpAccessChain %ptr_push_word %params %u1
+%tile_dst = OpLoad %uint %tile_dst_p
+%tile_dst_off = OpIMul %uint %tile_head %tile_dim
+%tile_dst_head = OpIAdd %uint %tile_dst %tile_dst_off
+    OpBranch %tile_out_loop
+%tile_out_loop = OpLabel
+%tile_out_col = OpPhi %uint %tile_lane %tile_stats_ready %tile_out_col_next %tile_next_out
+%tile_out_active = OpULessThan %bool %tile_out_col %tile_dim
+    OpLoopMerge %tile_all_cols %tile_next_out None
+    OpBranchConditional %tile_out_active %tile_out %tile_all_cols
+%tile_out = OpLabel
+%tile_out_at = OpIAdd %uint %tile_dst_head %tile_out_col
+%tile_out_ptr = OpAccessChain %ptr_word %state %u0 %tile_out_at
+%tile_v_col = OpIAdd %uint %tile_v_base %tile_out_col
+    OpSelectionMerge %tile_start_values None
+    OpBranchConditional %tile_first %tile_start_values %tile_previous_value
+%tile_previous_value = OpLabel
+%tile_sum_bits = OpLoad %uint %tile_out_ptr
+%tile_sum_before = OpBitcast %float %tile_sum_bits
+%tile_seed_scaled = OpFMul %float %tile_sum_before %tile_alpha
+    OpBranch %tile_start_values
+%tile_start_values = OpLabel
+%tile_seed = OpPhi %float %fzero %tile_out %tile_seed_scaled %tile_previous_value
+    OpBranch %tile_v_loop
+%tile_v_loop = OpLabel
+%tile_v_pos = OpPhi %uint %u0 %tile_start_values %tile_v_next %tile_v_advance
+%tile_v_acc = OpPhi %float %tile_seed %tile_start_values %tile_v_acc_next %tile_v_advance
+%tile_v_active = OpULessThan %bool %tile_v_pos %tile_count
+    OpLoopMerge %tile_store %tile_v_advance None
+    OpBranchConditional %tile_v_active %tile_v_step %tile_store
+%tile_v_step = OpLabel
+%tile_prob_at = OpIAdd %uint %tile_score_base %tile_v_pos
+%tile_prob_ptr = OpAccessChain %ptr_word %state %u0 %tile_prob_at
+%tile_prob_bits = OpLoad %uint %tile_prob_ptr
+%tile_prob = OpBitcast %float %tile_prob_bits
+%tile_v_off = OpIMul %uint %tile_v_pos %tile_kv_dim
+%tile_v_at = OpIAdd %uint %tile_v_col %tile_v_off
+%tile_v_ptr = OpAccessChain %ptr_word %cache %u0 %tile_v_at
+%tile_v_bits = OpLoad %uint %tile_v_ptr
+%tile_v = OpBitcast %float %tile_v_bits
+%tile_v_weighted = OpFMul %float %tile_prob %tile_v
+%tile_v_acc_next = OpFAdd %float %tile_v_acc %tile_v_weighted
+    OpBranch %tile_v_advance
+%tile_v_advance = OpLabel
+%tile_v_next = OpIAdd %uint %tile_v_pos %u1
+    OpBranch %tile_v_loop
+%tile_store = OpLabel
+%tile_normalized = OpFDiv %float %tile_v_acc %tile_weight
+%tile_result = OpSelect %float %tile_last %tile_normalized %tile_v_acc
+%tile_check = OpFunctionCall %void %finite %tile_result
+%tile_result_bits = OpBitcast %uint %tile_result
+    OpStore %tile_out_ptr %tile_result_bits
+    OpBranch %tile_next_out
+%tile_next_out = OpLabel
+%tile_out_col_next = OpIAdd %uint %tile_out_col %u32
+    OpBranch %tile_out_loop
+%tile_all_cols = OpLabel
+    OpBranch %tile_done
+%tile_done = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+; Copia o K/V da posição atual para a faixa que a contém.
+%cache_append = OpFunction %void Inline %sig7
+%append_entry = OpLabel
+%append_pos = OpFunctionCall %uint %position
+%append_start_p = OpAccessChain %ptr_push_word %params %u4
+%append_start = OpLoad %uint %append_start_p
+%append_row = OpISub %uint %append_pos %append_start
+%append_count_p = OpAccessChain %ptr_push_word %params %u11
+%append_count = OpLoad %uint %append_count_p
+%append_has_row = OpULessThan %bool %append_row %append_count
+%append_group = OpFunctionCall %uint %group_row
+%append_base = OpShiftLeftLogical %uint %append_group %u5
+%append_lane = OpLoad %uint %lane_id
+%append_index = OpIAdd %uint %append_base %append_lane
+%append_width_p = OpAccessChain %ptr_push_word %params %u5
+%append_width = OpLoad %uint %append_width_p
+%append_has_col = OpULessThan %bool %append_index %append_width
+%append_active = OpLogicalAnd %bool %append_has_row %append_has_col
+    OpSelectionMerge %append_done None
+    OpBranchConditional %append_active %append_copy %append_done
+%append_copy = OpLabel
+%append_keys_p = OpAccessChain %ptr_push_word %params %u2
+%append_keys = OpLoad %uint %append_keys_p
+%append_k_index = OpIAdd %uint %append_keys %append_index
+%append_k_ptr = OpAccessChain %ptr_word %state %u0 %append_k_index
+%append_k_bits = OpLoad %uint %append_k_ptr
+%append_values_p = OpAccessChain %ptr_push_word %params %u1
+%append_values = OpLoad %uint %append_values_p
+%append_v_index = OpIAdd %uint %append_values %append_index
+%append_v_ptr = OpAccessChain %ptr_word %state %u0 %append_v_index
+%append_v_bits = OpLoad %uint %append_v_ptr
+%append_row_offset = OpIMul %uint %append_row %append_width
+%append_k_cache_index = OpIAdd %uint %append_row_offset %append_index
+%append_k_cache_ptr = OpAccessChain %ptr_word %cache %u0 %append_k_cache_index
+    OpStore %append_k_cache_ptr %append_k_bits
+%append_v_base_p = OpAccessChain %ptr_push_word %params %u6
+%append_v_base = OpLoad %uint %append_v_base_p
+%append_v_cache_index = OpIAdd %uint %append_v_base %append_k_cache_index
+%append_v_cache_ptr = OpAccessChain %ptr_word %cache %u0 %append_v_cache_index
+    OpStore %append_v_cache_ptr %append_v_bits
+    OpBranch %append_done
+%append_done = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+; Resíduo e SwiGLU. Cada invocação escreve uma componente.
+%pointwise = OpFunction %void Inline %sig8
+%pointwise_gate = OpFunctionParameter %bool
+%pointwise_entry = OpLabel
+%pointwise_group = OpFunctionCall %uint %group_row
+%pointwise_start = OpShiftLeftLogical %uint %pointwise_group %u5
+%pointwise_lane = OpLoad %uint %lane_id
+%pointwise_index = OpIAdd %uint %pointwise_start %pointwise_lane
+%pointwise_n_p = OpAccessChain %ptr_push_word %params %u5
+%pointwise_n = OpLoad %uint %pointwise_n_p
+%pointwise_valid = OpULessThan %bool %pointwise_index %pointwise_n
+    OpSelectionMerge %pointwise_done None
+    OpBranchConditional %pointwise_valid %pointwise_value %pointwise_done
+%pointwise_value = OpLabel
+%pointwise_source_a_p = OpAccessChain %ptr_push_word %params %u2
+%pointwise_source_a = OpLoad %uint %pointwise_source_a_p
+%pointwise_ax = OpIAdd %uint %pointwise_source_a %pointwise_index
+%pointwise_a_addr = OpAccessChain %ptr_word %state %u0 %pointwise_ax
+%pointwise_a_bits = OpLoad %uint %pointwise_a_addr
+%pointwise_a = OpBitcast %float %pointwise_a_bits
+%pointwise_source_b_p = OpAccessChain %ptr_push_word %params %u3
+%pointwise_source_b = OpLoad %uint %pointwise_source_b_p
+%pointwise_bx = OpIAdd %uint %pointwise_source_b %pointwise_index
+%pointwise_b_addr = OpAccessChain %ptr_word %state %u0 %pointwise_bx
+%pointwise_b_bits = OpLoad %uint %pointwise_b_addr
+%pointwise_b = OpBitcast %float %pointwise_b_bits
+    OpSelectionMerge %pointwise_store None
+    OpBranchConditional %pointwise_gate %pointwise_silu %pointwise_residual
+%pointwise_residual = OpLabel
+%pointwise_sum = OpFAdd %float %pointwise_a %pointwise_b
+    OpBranch %pointwise_store
+%pointwise_silu = OpLabel
+%pointwise_abs = OpExtInst %float %glsl FAbs %pointwise_a
+%pointwise_negative = OpFNegate %float %pointwise_abs
+%pointwise_exp = OpExtInst %float %glsl Exp %pointwise_negative
+%pointwise_positive = OpFOrdGreaterThanEqual %bool %pointwise_a %fzero
+%pointwise_numerator = OpSelect %float %pointwise_positive %fone %pointwise_exp
+%pointwise_denominator = OpFAdd %float %fone %pointwise_exp
+%pointwise_sigmoid = OpFDiv %float %pointwise_numerator %pointwise_denominator
+%pointwise_swish = OpFMul %float %pointwise_a %pointwise_sigmoid
+%pointwise_activation = OpFMul %float %pointwise_swish %pointwise_b
+    OpBranch %pointwise_store
+%pointwise_store = OpLabel
+%pointwise_result = OpPhi %float %pointwise_sum %pointwise_residual %pointwise_activation %pointwise_silu
+%pointwise_validate = OpFunctionCall %void %finite %pointwise_result
+%pointwise_out_p = OpAccessChain %ptr_push_word %params %u1
+%pointwise_out = OpLoad %uint %pointwise_out_p
+%pointwise_o = OpIAdd %uint %pointwise_out %pointwise_index
+%pointwise_dst_addr = OpAccessChain %ptr_word %state %u0 %pointwise_o
+%pointwise_dst_bits = OpBitcast %uint %pointwise_result
+    OpStore %pointwise_dst_addr %pointwise_dst_bits
+    OpBranch %pointwise_done
+%pointwise_done = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+; Reduz os logits no dispositivo e publica o menor ID em caso de empate.
+%argmax = OpFunction %void Inline %sig7
+%argmax_entry = OpLabel
+%argmax_lane = OpLoad %uint %lane_id
+%argmax_n_p = OpAccessChain %ptr_push_word %params %u5
+%argmax_n = OpLoad %uint %argmax_n_p
+%argmax_logits_p = OpAccessChain %ptr_push_word %params %u2
+%argmax_logits = OpLoad %uint %argmax_logits_p
+    OpBranch %argmax_loop
+%argmax_loop = OpLabel
+%argmax_idx = OpPhi %uint %argmax_lane %argmax_entry %argmax_idx_next %argmax_advance
+%argmax_best = OpPhi %float %lowest %argmax_entry %argmax_value %argmax_advance
+%argmax_best_id = OpPhi %uint %u4294967295 %argmax_entry %argmax_token %argmax_advance
+%argmax_within = OpULessThan %bool %argmax_idx %argmax_n
+    OpLoopMerge %argmax_reduce %argmax_advance None
+    OpBranchConditional %argmax_within %argmax_read %argmax_reduce
+%argmax_read = OpLabel
+%argmax_at = OpIAdd %uint %argmax_logits %argmax_idx
+%argmax_logit_addr = OpAccessChain %ptr_word %state %u0 %argmax_at
+%argmax_logit_bits = OpLoad %uint %argmax_logit_addr
+%argmax_logit = OpBitcast %float %argmax_logit_bits
+%argmax_validate = OpFunctionCall %void %finite %argmax_logit
+%argmax_unset = OpIEqual %bool %argmax_best_id %u4294967295
+%argmax_better = OpFOrdGreaterThan %bool %argmax_logit %argmax_best
+%argmax_replace = OpLogicalOr %bool %argmax_unset %argmax_better
+%argmax_value = OpSelect %float %argmax_replace %argmax_logit %argmax_best
+%argmax_token = OpSelect %uint %argmax_replace %argmax_idx %argmax_best_id
+    OpBranch %argmax_advance
+%argmax_advance = OpLabel
+%argmax_idx_next = OpIAdd %uint %argmax_idx %u32
+    OpBranch %argmax_loop
+%argmax_reduce = OpLabel
+%argmax_max = OpFunctionCall %float %reduce_float %argmax_best %true
+%argmax_output = OpAccessChain %ptr_word %state %u0 %u1
+%argmax_first = OpIEqual %bool %argmax_lane %u0
+    OpSelectionMerge %argmax_ready None
+    OpBranchConditional %argmax_first %argmax_reset %argmax_ready
+%argmax_reset = OpLabel
+    OpStore %argmax_output %u4294967295
+    OpBranch %argmax_ready
+%argmax_ready = OpLabel
+    OpControlBarrier %u2 %u2 %u328
+%argmax_select = OpFOrdEqual %bool %argmax_max %argmax_best
+    OpSelectionMerge %argmax_done None
+    OpBranchConditional %argmax_select %argmax_publish %argmax_done
+%argmax_publish = OpLabel
+%argmax_previous = OpAtomicUMin %uint %argmax_output %u1 %u0 %argmax_best_id
+    OpBranch %argmax_done
+%argmax_done = OpLabel
+    OpReturn
+    OpFunctionEnd
+
+%main = OpFunction %void None %sig7
+%main_entry = OpLabel
+%main_op_p = OpAccessChain %ptr_push_word %params %u0
+%main_op = OpLoad %uint %main_op_p
+    OpSelectionMerge %main_done None
+    OpSwitch %main_op %main_done 0 %main_embed 1 %main_project 2 %main_normalize 3 %main_scores 4 %main_attend 5 %main_residual 6 %main_swiglu 7 %main_argmax 8 %main_softmax 9 %main_accumulate 10 %main_cache_append 11 %main_tile_scores 12 %main_tile_attend
+%main_embed = OpLabel
+%main_do_embed = OpFunctionCall %void %embed
+    OpBranch %main_done
+%main_project = OpLabel
+%main_do_project = OpFunctionCall %void %project
+    OpBranch %main_done
+%main_normalize = OpLabel
+%main_do_normalize = OpFunctionCall %void %normalize
+    OpBranch %main_done
+%main_scores = OpLabel
+%main_do_scores = OpFunctionCall %void %scores %false
+    OpBranch %main_done
+%main_tile_scores = OpLabel
+%main_do_tile_scores = OpFunctionCall %void %scores %true
+    OpBranch %main_done
+%main_tile_attend = OpLabel
+%main_do_tile_attend = OpFunctionCall %void %attend_tile
+    OpBranch %main_done
+%main_attend = OpLabel
+%main_do_attend = OpFunctionCall %void %attend %false
+    OpBranch %main_done
+%main_softmax = OpLabel
+%main_do_softmax = OpFunctionCall %void %softmax_pass
+    OpBranch %main_done
+%main_accumulate = OpLabel
+%main_do_accumulate = OpFunctionCall %void %attend %true
+    OpBranch %main_done
+%main_cache_append = OpLabel
+%main_do_cache_append = OpFunctionCall %void %cache_append
+    OpBranch %main_done
+%main_residual = OpLabel
+%main_do_residual = OpFunctionCall %void %pointwise %false
+    OpBranch %main_done
+%main_swiglu = OpLabel
+%main_do_swiglu = OpFunctionCall %void %pointwise %true
+    OpBranch %main_done
+%main_argmax = OpLabel
+%main_do_argmax = OpFunctionCall %void %argmax
+    OpBranch %main_done
+%main_done = OpLabel
+    OpReturn
+    OpFunctionEnd

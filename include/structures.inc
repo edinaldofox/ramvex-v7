@@ -1,3 +1,6 @@
+%ifndef RAMVEX_STRUCTURES
+%define RAMVEX_STRUCTURES
+
 ; Descritor da arena. Deve começar zerado e ter posse exclusiva.
 struc Arena
  .base: resq 1
@@ -43,3 +46,5 @@ struc ComputeTask
  .dependency: resq 1
  .completion: resq 1
 endstruc
+
+%endif

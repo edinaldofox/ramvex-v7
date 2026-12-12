@@ -4,7 +4,7 @@ default rel
 %include "gguf.inc"
 %include "linux.inc"
 
-extern gguf_map_fd, gguf_tensor_at, gguf_unmap
+extern gguf_map_fd, gguf_map_metadata_fd, gguf_tensor_at, gguf_unmap
 global _start
 
 %macro check_eq 2
@@ -38,6 +38,10 @@ _start:
     mov r15d, 336
     cmp word [rax], 'a'
     je .open
+    cmp word [rax], 'q'
+    je .open
+    cmp word [rax], 'p'
+    je .open
     mov r14d, 32
     mov r15d, 288
     cmp word [rax], 'd'
@@ -69,6 +73,9 @@ _start:
     mov ebx, eax
     lea rdi, [model]
     mov esi, ebx
+    mov rax, [rsp + 24]
+    cmp word [rax], 'p'
+    je .probe
     call gguf_map_fd
     check_eq rax, r13
 
@@ -120,6 +127,9 @@ _start:
     check_eq dword [rax], 'firs'
     check_eq byte [rax + 4], 't'
     check_eq dword [tensor + GgufTensor.rank], 2
+    mov rax, [rsp + 24]
+    cmp word [rax], 'q'
+    je .quantized
     check_eq dword [tensor + GgufTensor.dtype], 0
     check_eq qword [tensor + GgufTensor.dims], 2
     check_eq qword [tensor + GgufTensor.dims + 8], 3
@@ -128,6 +138,17 @@ _start:
     check_eq qword [tensor + GgufTensor.file_offset], r15
     check_eq dword [r12 + r15], 0x3f800000
     check_eq dword [r12 + r15 + 20], 0x40c00000
+    jmp .out_of_bounds
+.quantized:
+    check_eq dword [tensor + GgufTensor.dtype], GGUF_TENSOR_Q8_0
+    check_eq qword [tensor + GgufTensor.dims], 32
+    check_eq qword [tensor + GgufTensor.dims + 8], 1
+    check_eq qword [tensor + GgufTensor.dims + 16], 0
+    check_eq qword [tensor + GgufTensor.length], 34
+    check_eq qword [tensor + GgufTensor.file_offset], r15
+    check_eq word [r12 + r15], 0x3800
+    check_eq byte [r12 + r15 + 33], -3
+.out_of_bounds:
     tensor_at 2
     check_eq rax, -ENOENT
     check_eq qword [tensor + GgufTensor.file_offset], r15
@@ -160,6 +181,29 @@ _start:
     check_eq rax, 0
     xor edi, edi
     jmp exit
+
+.probe:
+    call gguf_map_metadata_fd
+    check_eq rax, 0
+    mov r12, [model + GgufFile.base]
+    check_eq qword [model + GgufFile.data_offset], 0
+    check_eq qword [model + GgufFile.tensor_count], 2
+    check_eq qword [model + GgufFile.architecture_length], 5
+    mov rax, [model + GgufFile.architecture]
+    check_eq dword [rax], 'llam'
+    mov qword [tensor + GgufTensor.file_offset], 0x1234
+    tensor_at 0
+    check_eq rax, -ENOTSUP
+    check_eq qword [tensor + GgufTensor.file_offset], 0x1234
+    lea rdi, [model]
+    mov esi, ebx
+    call gguf_map_fd
+    check_eq rax, -EBUSY
+    mov eax, SYS_close
+    mov edi, ebx
+    syscall
+    check_eq rax, 0
+    jmp .release
 
 fail:
     mov eax, SYS_write

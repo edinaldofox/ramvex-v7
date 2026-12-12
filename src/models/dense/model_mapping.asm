@@ -4,7 +4,7 @@ default rel
 %include "linux.inc"
 %include "dense_model.inc"
 
-extern gguf_map_fd, gguf_unmap, gguf_tensor_at
+extern gguf_map_fd, gguf_unmap, gguf_tensor_find
 global dense_model_map_fd:function, dense_model_unmap:function
 
 struc WeightSpec
@@ -94,7 +94,7 @@ dense_model_map_fd:
     mov edx, [r13 + WeightSpec.name_length]
     mov rcx, rsp
     lea rdi, [rbx + DenseModelF32.file]
-    call find_tensor
+    call gguf_tensor_find
     test rax, rax
     jnz .release
     cmp dword [rsp + GgufTensor.dtype], GGUF_TENSOR_F32
@@ -155,42 +155,6 @@ dense_model_map_fd:
     ret
 .invalid:
     mov rax, -EINVAL
-    ret
-
-; rdi = GgufFile, rsi = nome, rdx = bytes do nome, rcx = GgufTensor.
-; rax = 0 ou -errno. O diretório é pequeno e a busca usa o nome completo.
-find_tensor:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    mov rbx, rdi
-    mov r12, rsi
-    mov r13, rdx
-    mov r14, rcx
-    xor r15d, r15d
-.next:
-    mov rdi, rbx
-    mov rsi, r15
-    mov rdx, r14
-    call gguf_tensor_at
-    test rax, rax
-    jnz .return
-    inc r15
-    cmp r13, [r14 + GgufTensor.name_length]
-    jne .next
-    mov rsi, [r14 + GgufTensor.name]
-    mov rdi, r12
-    mov rcx, r13
-    repe cmpsb
-    jne .next
-.return:
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
     ret
 
 ; rdi = DenseModelF32, rax = 0 ou -errno. Libera o mapa e invalida os pesos.

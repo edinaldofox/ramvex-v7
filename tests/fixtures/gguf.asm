@@ -6,6 +6,16 @@ bits 64
     dq 0, 0
 %else
 
+%ifdef Q8_0
+    %define QUANTIZED_FIRST
+%elifdef Q8_BAD_ROW
+    %define QUANTIZED_FIRST
+%elifdef Q8_SIZE_OVERFLOW
+    %define QUANTIZED_FIRST
+%elifdef Q8_OVERLAP
+    %define QUANTIZED_FIRST
+%endif
+
 %macro string 1
     dq %%end - %%bytes
     %%bytes: db %1
@@ -100,11 +110,19 @@ string "first"
     dq (1 << 62), 4
 %elifdef BYTE_COUNT_OVERFLOW
     dq (1 << 62), 1
+%elifdef Q8_BAD_ROW
+    dq 16, 2
+%elifdef Q8_SIZE_OVERFLOW
+    dq 32, (1 << 62)
+%elifdef QUANTIZED_FIRST
+    dq 32, 1
 %else
     dq 2, 3
 %endif
 %ifdef BAD_DTYPE
-    dd 2
+    dd 10 ; Q2_K ainda não implementado.
+%elifdef QUANTIZED_FIRST
+    dd 8
 %else
     dd 0
 %endif
@@ -120,6 +138,8 @@ dq 1, 1, 2, 1
 dd 1
 %ifdef OVERLAP
     dq 0
+%elifdef Q8_OVERLAP
+    dq ALIGNMENT
 %elifdef UNALIGNED_OFFSET
     dq 1
 %elifdef OUTSIDE_OFFSET
@@ -131,11 +151,17 @@ dd 1
 %endif
 
 times ((ALIGNMENT - (($ - $$) % ALIGNMENT)) % ALIGNMENT) db 0
-dd 1.0, 2.0, 3.0, 4.0, 5.0, 6.0
-%ifdef DEFAULT_ALIGNMENT
-    times (ALIGNMENT - 24) db 0
+first_data:
+%ifdef QUANTIZED_FIRST
+    dw 0x3800
+    times 32 db -3
 %else
-    times (ALIGNMENT * 2 - 24) db 0
+    dd 1.0, 2.0, 3.0, 4.0, 5.0, 6.0
+%endif
+%ifdef DEFAULT_ALIGNMENT
+    times (ALIGNMENT - ($ - first_data)) db 0
+%else
+    times (ALIGNMENT * 2 - ($ - first_data)) db 0
 %endif
 dw 0x3c00, 0xc000
 %ifdef DEFAULT_ALIGNMENT

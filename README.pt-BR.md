@@ -6,7 +6,7 @@
 
 Motor experimental de inferência de IA com runtime próprio integralmente em Assembly, RAM como armazenamento central dos pesos, GPUs heterogêneas e processamento especulativo. A hipótese é maximizar tokens úteis por byte lido e minimizar comunicação PCIe.
 
-**Estado** · A arquitetura V7 tem arena de memória, cache KV e bloco Transformer escalar validados em testes. A CLI prevê o próximo ID de token com um modelo GGUF sintético.
+**Estado** · A CLI completa prompts de texto com os pesos treinados de Stories260K em CPU e reaproveita o cache KV entre passos. Os logits e os IDs greedy foram conferidos com uma referência escalar. [Inferência com Stories260K](src/models/stories260k/README.md)
 
 ## Pilares
 
@@ -28,6 +28,12 @@ make test
 
 O `make test` compila o executável e roda as suítes de CPU. Use `make -s demo` para prever o próximo ID de token com o modelo sintético. [Testes](tests/README.md) · [Inferência com GGUF](src/inference/README.md)
 
+`./build/ramvex cpu-info` mostra se AVX, AVX2 e FMA estão disponíveis para o processo. [Detecção de recursos da CPU](src/core/README.md#recursos-da-cpu)
+
+O comando `qwen3-generate` roda GGUFs de Qwen3 denso a partir de IDs de token. O carregador lê as dimensões do arquivo e aceita matrizes em oito tipos de peso. Com `--backend vulkan-only`, o binário Vulkan executa o prefill e o decode inteiros na GPU, com o cache K/V no dispositivo e sem fallback para CPU. O modo automático usa projeções Vulkan elegíveis em uma sessão híbrida. [Executar Qwen3 e conhecer a cobertura validada](src/models/qwen3/README.md)
+
+Os comandos `tokenize` e `detokenize` convertem texto e IDs com o vocabulário SentencePiece do GGUF de Stories260K. [Demonstração](src/tokenizer/README.md)
+
 Para a etapa GPU, instalar `libvulkan-dev`, `vulkan-tools` e `spirv-tools`. O kernel Linux e drivers externos são permitidos.
 
 ### Desenvolvimento com Docker Compose
@@ -45,6 +51,10 @@ O serviço `dev` usa Ubuntu 24.04 x86-64 com NASM, Binutils e Make. A pasta do p
 O serviço usa UID e GID `1000:1000` por padrão. Em máquinas com outros IDs, exporte `RAMVEX_UID` e `RAMVEX_GID` com os valores de `id -u` e `id -g` antes de iniciar o Compose. Use `docker compose down` para encerrar o ambiente.
 
 Para testar as transferências Vulkan, use o serviço `vulkan`, com o nó de render da GPU. Os comandos e os ajustes de dispositivo estão no [guia do módulo Vulkan](src/compute/gpu/vulkan/README.md#executar-os-testes).
+
+O primeiro kernel GPU executa [multiplicação matriz-vetor FP32 em SPIR-V](src/compute/gpu/kernels/README.md), com um teste que compara a saída à referência escalar.
+
+Compile com `make vulkan` para usar `ramvex-vulkan`. Nesse binário, `stories-complete` tenta projetar os logits na GPU por padrão e recorre à CPU em caso de falha. Use `--backend cpu` para a referência escalar ou `--backend vulkan --gpu-index <índice>` para escolher uma GPU listada por `build/ramvex-vulkan gpu-info --details`. [Compilar e verificar no WSL](src/models/stories260k/README.md#verificar-no-wsl) · [Inventário Vulkan](src/compute/gpu/vulkan/README.md)
 
 ## Documentação
 

@@ -2,18 +2,44 @@
 ; Os layouts correspondem à ABI SysV AMD64.
 
 VkInstanceCreateInfo_size equ 64
+VkInstanceCreateInfo.pApplicationInfo equ 24
+VkApplicationInfo_size equ 48
+VkApplicationInfo.apiVersion equ 44
 
 VkPhysicalDeviceProperties_size equ 824
+VkPhysicalDeviceProperties.apiVersion equ 0
 VkPhysicalDeviceProperties.deviceType equ 16
 VkPhysicalDeviceProperties.vendorID equ 8
 VkPhysicalDeviceProperties.deviceID equ 12
 VkPhysicalDeviceProperties.deviceName equ 20
+VkPhysicalDeviceProperties.limits equ 296
+VkPhysicalDeviceLimits.maxStorageBufferRange equ 28
+VkPhysicalDeviceLimits.maxPushConstantsSize equ 32
+VkPhysicalDeviceLimits.maxMemoryAllocationCount equ 36
+VkPhysicalDeviceLimits.maxComputeSharedMemorySize equ 216
+VkPhysicalDeviceLimits.maxComputeWorkGroupCount equ 220
+VkPhysicalDeviceLimits.maxComputeWorkGroupInvocations equ 232
+VkPhysicalDeviceLimits.maxComputeWorkGroupSize equ 236
+VkPhysicalDeviceLimits.nonCoherentAtomSize equ 496
+
+VkPhysicalDeviceProperties2_size equ 840
+VkPhysicalDeviceProperties2.pNext equ 8
+VkPhysicalDevicePCIBusInfoPropertiesEXT_size equ 32
+VkPhysicalDevicePCIBusInfoPropertiesEXT.pciDomain equ 16
+VkPhysicalDevicePCIBusInfoPropertiesEXT.pciBus equ 20
+VkPhysicalDevicePCIBusInfoPropertiesEXT.pciDevice equ 24
+VkPhysicalDevicePCIBusInfoPropertiesEXT.pciFunction equ 28
+VkExtensionProperties_size equ 260
 
 VkQueueFamilyProperties_size equ 24
 VkQueueFamilyProperties.queueFlags equ 0
 VkQueueFamilyProperties.queueCount equ 4
 
 VkPhysicalDeviceMemoryProperties_size equ 520
+VkPhysicalDeviceMemoryProperties.memoryHeapCount equ 260
+VkPhysicalDeviceMemoryProperties.memoryHeaps equ 264
+VkMemoryHeap_size equ 16
+VkMemoryHeap.flags equ 8
 VkPhysicalDeviceMemoryProperties.memoryTypeCount equ 0
 VkPhysicalDeviceMemoryProperties.memoryTypes equ 4
 
@@ -71,13 +97,65 @@ VkSubmitInfo_size equ 72
 VkSubmitInfo.commandBufferCount equ 40
 VkSubmitInfo.pCommandBuffers equ 48
 
+VkDescriptorSetLayoutCreateInfo_size equ 32
+VkDescriptorSetLayoutCreateInfo.bindingCount equ 20
+VkDescriptorSetLayoutCreateInfo.pBindings equ 24
+
+VkPipelineLayoutCreateInfo_size equ 48
+VkPipelineLayoutCreateInfo.setLayoutCount equ 20
+VkPipelineLayoutCreateInfo.pSetLayouts equ 24
+VkPipelineLayoutCreateInfo.pushConstantRangeCount equ 32
+VkPipelineLayoutCreateInfo.pPushConstantRanges equ 40
+
+VkDescriptorPoolCreateInfo_size equ 40
+VkDescriptorPoolCreateInfo.maxSets equ 20
+VkDescriptorPoolCreateInfo.poolSizeCount equ 24
+VkDescriptorPoolCreateInfo.pPoolSizes equ 32
+
+VkDescriptorSetAllocateInfo_size equ 40
+VkDescriptorSetAllocateInfo.descriptorPool equ 16
+VkDescriptorSetAllocateInfo.descriptorSetCount equ 24
+VkDescriptorSetAllocateInfo.pSetLayouts equ 32
+
+VkWriteDescriptorSet_size equ 64
+VkWriteDescriptorSet.dstSet equ 16
+VkWriteDescriptorSet.dstBinding equ 24
+VkWriteDescriptorSet.descriptorCount equ 32
+VkWriteDescriptorSet.descriptorType equ 36
+VkWriteDescriptorSet.pBufferInfo equ 48
+
+VkDescriptorBufferInfo_size equ 24
+VkDescriptorBufferInfo.buffer equ 0
+VkDescriptorBufferInfo.offset equ 8
+VkDescriptorBufferInfo.range equ 16
+
+VkShaderModuleCreateInfo_size equ 40
+VkShaderModuleCreateInfo.codeSize equ 24
+VkShaderModuleCreateInfo.pCode equ 32
+
+VkComputePipelineCreateInfo_size equ 96
+VkComputePipelineCreateInfo.stage equ 24
+VkComputePipelineCreateInfo.layout equ 72
+VkComputePipelineCreateInfo.basePipelineIndex equ 88
+
+VkPipelineShaderStageCreateInfo.stage equ 20
+VkPipelineShaderStageCreateInfo.module equ 24
+VkPipelineShaderStageCreateInfo.pName equ 32
+
 VK_SUCCESS equ 0
 VK_INCOMPLETE equ 5
 VK_TIMEOUT equ 2
 VK_ERROR_OUT_OF_DEVICE_MEMORY equ -2
+VK_ERROR_INITIALIZATION_FAILED equ -3
 VK_ERROR_DEVICE_LOST equ -4
+VK_ERROR_INCOMPATIBLE_DRIVER equ -9
 VK_ERROR_FEATURE_NOT_PRESENT equ -8
 VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO equ 1
+VK_STRUCTURE_TYPE_APPLICATION_INFO equ 0
+VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 equ 1000059001
+VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT equ 1000212000
+VK_API_VERSION_1_1 equ 4198400
+VK_MAX_MEMORY_HEAPS equ 16
 VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO equ 2
 VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO equ 3
 VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO equ 12
@@ -89,20 +167,39 @@ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE equ 6
 VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO equ 42
 VK_STRUCTURE_TYPE_MEMORY_BARRIER equ 46
 VK_STRUCTURE_TYPE_SUBMIT_INFO equ 4
+VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO equ 16
+VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO equ 18
+VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO equ 29
+VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO equ 30
+VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO equ 32
+VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO equ 33
+VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO equ 34
+VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET equ 35
 VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU equ 1
 VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU equ 2
 VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU equ 3
+VK_PHYSICAL_DEVICE_TYPE_CPU equ 4
 VK_QUEUE_TRANSFER_BIT equ 4
 VK_QUEUE_GRAPHICS_BIT equ 1
 VK_QUEUE_COMPUTE_BIT equ 2
 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT equ 2
+VK_MEMORY_PROPERTY_HOST_COHERENT_BIT equ 4
+VK_MEMORY_PROPERTY_HOST_CACHED_BIT equ 8
+VK_MAX_MEMORY_TYPES equ 32
 VK_BUFFER_USAGE_TRANSFER_SRC_BIT equ 1
 VK_BUFFER_USAGE_TRANSFER_DST_BIT equ 2
+VK_BUFFER_USAGE_STORAGE_BUFFER_BIT equ 32
+VK_DESCRIPTOR_TYPE_STORAGE_BUFFER equ 7
+VK_SHADER_STAGE_COMPUTE_BIT equ 32
+VK_PIPELINE_BIND_POINT_COMPUTE equ 1
 VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT equ 1
 VK_PIPELINE_STAGE_TRANSFER_BIT equ 4096
 VK_PIPELINE_STAGE_HOST_BIT equ 16384
+VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT equ 2048
 VK_ACCESS_TRANSFER_WRITE_BIT equ 4096
 VK_ACCESS_HOST_READ_BIT equ 8192
+VK_ACCESS_SHADER_READ_BIT equ 32
+VK_ACCESS_SHADER_WRITE_BIT equ 64
 VK_MAX_PHYSICAL_DEVICE_NAME_SIZE equ 256
 VK_HEADER_VERSION equ 275
 

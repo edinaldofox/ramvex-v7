@@ -1,0 +1,391 @@
+; Cada grupo de 32 invocações calcula uma linha Q4_K, Q5_K ou Q6_K por posição.
+; O mapa guarda os pesos GGUF compactados seguidos pelas ativações FP32.
+; Os pontos de entrada compartilham o despacho, o produto e a redução.
+               OpCapability Shader
+%glsl        = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main_q4 "q4_k" %group_id %local_id %num_groups
+               OpEntryPoint GLCompute %main_q5 "q5_k" %group_id %local_id %num_groups
+               OpEntryPoint GLCompute %main_q6 "q6_k" %group_id %local_id %num_groups
+               OpExecutionMode %main_q4 LocalSize 32 1 1
+               OpExecutionMode %main_q5 LocalSize 32 1 1
+               OpExecutionMode %main_q6 LocalSize 32 1 1
+               OpDecorate %group_id BuiltIn WorkgroupId
+               OpDecorate %num_groups BuiltIn NumWorkgroups
+               OpDecorate %local_id BuiltIn LocalInvocationIndex
+               OpDecorate %words ArrayStride 4
+               OpDecorate %floats ArrayStride 4
+               OpMemberDecorate %packed 0 Offset 0
+               OpMemberDecorate %results 0 Offset 0
+               OpDecorate %packed BufferBlock
+               OpDecorate %results BufferBlock
+               OpDecorate %input DescriptorSet 0
+               OpDecorate %input Binding 0
+               OpDecorate %input NonWritable
+               OpDecorate %output DescriptorSet 0
+               OpDecorate %output Binding 1
+               OpDecorate %output NonReadable
+               OpDecorate %shape Block
+               OpMemberDecorate %shape 0 Offset 0
+               OpMemberDecorate %shape 1 Offset 4
+               OpDecorate %q4_multiplier NoContraction
+               OpDecorate %q4_bias NoContraction
+               OpDecorate %q4_scaled NoContraction
+               OpDecorate %q4_weight NoContraction
+               OpDecorate %q6_weight NoContraction
+               OpDecorate %product NoContraction
+               OpDecorate %new_sum NoContraction
+
+%void           = OpTypeVoid
+%uint           = OpTypeInt 32 0
+%int            = OpTypeInt 32 1
+%float          = OpTypeFloat 32
+%bool           = OpTypeBool
+%uvec3          = OpTypeVector %uint 3
+%vec2           = OpTypeVector %float 2
+%zero           = OpConstant %uint 0
+%one            = OpConstant %uint 1
+%two            = OpConstant %uint 2
+%three          = OpConstant %uint 3
+%eight          = OpConstant %uint 8
+%half_group     = OpConstant %uint 16
+%group_size     = OpConstant %uint 32
+%four           = OpConstant %uint 4
+%five           = OpConstant %uint 5
+%six            = OpConstant %uint 6
+%seven          = OpConstant %uint 7
+%fifteen        = OpConstant %uint 15
+%mask_6         = OpConstant %uint 63
+%mask_byte      = OpConstant %uint 255
+%head_q4_quants = OpConstant %uint 16
+%head_q5_high   = OpConstant %uint 16
+%head_q5_quants = OpConstant %uint 48
+%head_q6_high   = OpConstant %uint 128
+%head_q6_scales = OpConstant %uint 192
+%head_q6_delta  = OpConstant %uint 208
+%block_q4_bytes = OpConstant %uint 144
+%block_q5_bytes = OpConstant %uint 176
+%block_q6_bytes = OpConstant %uint 210
+%center_q6      = OpConstant %int 32
+%shared_order   = OpConstant %uint 264 ; AcquireRelease | WorkgroupMemory
+%zero_f32       = OpConstant %float 0
+%words          = OpTypeRuntimeArray %uint
+%floats         = OpTypeRuntimeArray %float
+%partials       = OpTypeArray %float %group_size
+%packed         = OpTypeStruct %words
+%results        = OpTypeStruct %floats
+%shape          = OpTypeStruct %uint %uint
+%ptr_group_id   = OpTypePointer Input %uvec3
+%ptr_local_id   = OpTypePointer Input %uint
+%ptr_packed     = OpTypePointer Uniform %packed
+%ptr_results    = OpTypePointer Uniform %results
+%ptr_word       = OpTypePointer Uniform %uint
+%ptr_result     = OpTypePointer Uniform %float
+%ptr_shape      = OpTypePointer PushConstant %shape
+%ptr_dimension  = OpTypePointer PushConstant %uint
+%ptr_partials   = OpTypePointer Workgroup %partials
+%ptr_partial    = OpTypePointer Workgroup %float
+%group_id       = OpVariable %ptr_group_id Input
+%num_groups     = OpVariable %ptr_group_id Input
+%local_id       = OpVariable %ptr_local_id Input
+%input          = OpVariable %ptr_packed Uniform
+%output         = OpVariable %ptr_results Uniform
+%dimensions     = OpVariable %ptr_shape PushConstant
+%shared         = OpVariable %ptr_partials Workgroup
+%entry          = OpTypeFunction %void
+%read_type      = OpTypeFunction %uint %uint
+%weight45_type  = OpTypeFunction %float %uint %uint %uint %bool
+%weight_type    = OpTypeFunction %float %uint %uint %uint
+%project_type   = OpTypeFunction %void %uint %uint
+
+%main_q4        = OpFunction %void None %entry
+%entry_q4       = OpLabel
+%call_q4        = OpFunctionCall %void %project %four %block_q4_bytes
+                  OpReturn
+                  OpFunctionEnd
+
+%main_q5        = OpFunction %void None %entry
+%entry_q5       = OpLabel
+%call_q5        = OpFunctionCall %void %project %five %block_q5_bytes
+                  OpReturn
+                  OpFunctionEnd
+
+%main_q6        = OpFunction %void None %entry
+%entry_q6       = OpLabel
+%call_q6        = OpFunctionCall %void %project %six %block_q6_bytes
+                  OpReturn
+                  OpFunctionEnd
+
+; O mapa é uma sequência de palavras de 32 bits. Retorna a palavra
+; iniciando pelo byte pedido, deslocada para expor o byte nos bits baixos.
+%read_shifted   = OpFunction %uint Inline %read_type
+%byte_address   = OpFunctionParameter %uint
+%read_start     = OpLabel
+%word_index     = OpShiftRightLogical %uint %byte_address %two
+%byte_offset    = OpBitwiseAnd %uint %byte_address %three
+%bit_offset     = OpIMul %uint %byte_offset %eight
+%word_address   = OpAccessChain %ptr_word %input %zero %word_index
+%word           = OpLoad %uint %word_address
+%shifted        = OpShiftRightLogical %uint %word %bit_offset
+                  OpReturnValue %shifted
+                  OpFunctionEnd
+
+%read_byte      = OpFunction %uint Inline %read_type
+%byte_index     = OpFunctionParameter %uint
+%byte_label     = OpLabel
+%raw_byte       = OpFunctionCall %uint %read_shifted %byte_index
+%byte           = OpBitwiseAnd %uint %raw_byte %mask_byte
+                  OpReturnValue %byte
+                  OpFunctionEnd
+
+; Q4_K e Q5_K compartilham as escalas FP16 e as subescalas de seis bits.
+; Q5_K acrescenta 32 bytes com o quinto bit antes dos nibbles.
+%unpack_q45     = OpFunction %float Inline %weight45_type
+%q4_base        = OpFunctionParameter %uint
+%q4_group       = OpFunctionParameter %uint
+%q4_lane        = OpFunctionParameter %uint
+%has_high_bit   = OpFunctionParameter %bool
+%q4_start       = OpLabel
+%q4_delta_word  = OpFunctionCall %uint %read_shifted %q4_base
+%q4_deltas      = OpExtInst %vec2 %glsl UnpackHalf2x16 %q4_delta_word
+%q4_delta       = OpCompositeExtract %float %q4_deltas 0
+%q4_min_delta   = OpCompositeExtract %float %q4_deltas 1
+%q4_scale_base  = OpIAdd %uint %q4_base %four
+%q4_scale_byte  = OpIAdd %uint %q4_scale_base %q4_group
+%q4_min_byte    = OpIAdd %uint %q4_scale_byte %four
+%q4_scale0      = OpFunctionCall %uint %read_byte %q4_scale_byte
+%q4_min0        = OpFunctionCall %uint %read_byte %q4_min_byte
+%q4_simple      = OpULessThan %bool %q4_group %four
+                  OpSelectionMerge %q4_merge None
+                  OpBranchConditional %q4_simple %q4_direct %q4_split
+
+%q4_direct      = OpLabel
+%q4_scale_low   = OpBitwiseAnd %uint %q4_scale0 %mask_6
+%q4_min_low     = OpBitwiseAnd %uint %q4_min0 %mask_6
+                  OpBranch %q4_merge
+
+%q4_split       = OpLabel
+%q4_extra_addr  = OpIAdd %uint %q4_base %q4_group
+%q4_extra       = OpFunctionCall %uint %read_byte %q4_extra_addr
+%q4_hi_scale    = OpShiftRightLogical %uint %q4_extra %six
+%q4_hi_min      = OpShiftRightLogical %uint %q4_scale0 %six
+%q4_scaled_hi   = OpShiftLeftLogical %uint %q4_hi_scale %four
+%q4_min_hi      = OpShiftLeftLogical %uint %q4_hi_min %four
+%q4_scale_nib   = OpBitwiseAnd %uint %q4_min0 %fifteen
+%q4_min_nib     = OpShiftRightLogical %uint %q4_min0 %four
+%q4_scale_full  = OpBitwiseOr %uint %q4_scaled_hi %q4_scale_nib
+%q4_min_full    = OpBitwiseOr %uint %q4_min_hi %q4_min_nib
+                  OpBranch %q4_merge
+
+%q4_merge       = OpLabel
+%q4_scale       = OpPhi %uint %q4_scale_low %q4_direct %q4_scale_full %q4_split
+%q4_min         = OpPhi %uint %q4_min_low %q4_direct %q4_min_full %q4_split
+%q4_scale_f32   = OpConvertUToF %float %q4_scale
+%q4_min_f32     = OpConvertUToF %float %q4_min
+%q4_multiplier  = OpFMul %float %q4_delta %q4_scale_f32
+%q4_bias        = OpFMul %float %q4_min_delta %q4_min_f32
+%q4_pair        = OpShiftRightLogical %uint %q4_group %one
+%q4_pair_offset = OpIMul %uint %q4_pair %group_size
+%quant_offset   = OpSelect %uint %has_high_bit %head_q5_quants %head_q4_quants
+%q4_quant_base  = OpIAdd %uint %q4_base %quant_offset
+%q4_quant_group = OpIAdd %uint %q4_quant_base %q4_pair_offset
+%q4_quant_index = OpIAdd %uint %q4_quant_group %q4_lane
+%q4_packed      = OpFunctionCall %uint %read_byte %q4_quant_index
+%q4_parity      = OpBitwiseAnd %uint %q4_group %one
+%q4_shift       = OpIMul %uint %q4_parity %four
+%quant_low      = OpBitFieldUExtract %uint %q4_packed %q4_shift %four
+                  OpSelectionMerge %quant_ready None
+                  OpBranchConditional %has_high_bit %q5_high %quant_ready
+
+%q5_high        = OpLabel
+%q5_high_base   = OpIAdd %uint %q4_base %head_q5_high
+%q5_high_index  = OpIAdd %uint %q5_high_base %q4_lane
+%q5_high_packed = OpFunctionCall %uint %read_byte %q5_high_index
+%q5_high_bit    = OpBitFieldUExtract %uint %q5_high_packed %q4_group %one
+%q5_top         = OpShiftLeftLogical %uint %q5_high_bit %four
+%q5_quant       = OpBitwiseOr %uint %quant_low %q5_top
+                  OpBranch %quant_ready
+
+%quant_ready    = OpLabel
+%quant          = OpPhi %uint %quant_low %q4_merge %q5_quant %q5_high
+%q4_quant_f32   = OpConvertUToF %float %quant
+%q4_scaled      = OpFMul %float %q4_multiplier %q4_quant_f32
+%q4_weight      = OpFSub %float %q4_scaled %q4_bias
+                  OpReturnValue %q4_weight
+                  OpFunctionEnd
+
+; Q6_K. Cada metade de 128 elementos tem quatro grupos de 32.
+; A escala de oito bits com sinal muda a cada 16 elementos.
+%unpack_q6      = OpFunction %float Inline %weight_type
+%q6_base        = OpFunctionParameter %uint
+%q6_group       = OpFunctionParameter %uint
+%q6_lane        = OpFunctionParameter %uint
+%q6_start       = OpLabel
+%q6_half        = OpShiftRightLogical %uint %q6_group %two
+%q6_local       = OpBitwiseAnd %uint %q6_group %three
+%q6_half_low    = OpShiftLeftLogical %uint %q6_half %six
+%q6_parity      = OpBitwiseAnd %uint %q6_local %one
+%q6_low_group   = OpShiftLeftLogical %uint %q6_parity %five
+%q6_low_start   = OpIAdd %uint %q6_base %q6_half_low
+%q6_low_bank    = OpIAdd %uint %q6_low_start %q6_low_group
+%q6_low_index   = OpIAdd %uint %q6_low_bank %q6_lane
+%q6_low_packed  = OpFunctionCall %uint %read_byte %q6_low_index
+%q6_low_select  = OpBitwiseAnd %uint %q6_local %two
+%q6_low_shift   = OpShiftLeftLogical %uint %q6_low_select %one
+%q6_low         = OpBitFieldUExtract %uint %q6_low_packed %q6_low_shift %four
+%q6_high_base   = OpIAdd %uint %q6_base %head_q6_high
+%q6_half_high   = OpShiftLeftLogical %uint %q6_half %five
+%q6_high_bank   = OpIAdd %uint %q6_high_base %q6_half_high
+%q6_high_index  = OpIAdd %uint %q6_high_bank %q6_lane
+%q6_high_packed = OpFunctionCall %uint %read_byte %q6_high_index
+%q6_high_shift  = OpIMul %uint %q6_local %two
+%q6_high        = OpBitFieldUExtract %uint %q6_high_packed %q6_high_shift %two
+%q6_top         = OpShiftLeftLogical %uint %q6_high %four
+%q6_quant       = OpBitwiseOr %uint %q6_top %q6_low
+%q6_signed      = OpBitcast %int %q6_quant
+%q6_centered    = OpISub %int %q6_signed %center_q6
+%q6_scale_base  = OpIAdd %uint %q6_base %head_q6_scales
+%q6_scale_group = OpIMul %uint %q6_group %two
+%q6_scale_pair  = OpIAdd %uint %q6_scale_base %q6_scale_group
+%q6_scale_side  = OpShiftRightLogical %uint %q6_lane %four
+%q6_scale_index = OpIAdd %uint %q6_scale_pair %q6_scale_side
+%q6_scale_word  = OpFunctionCall %uint %read_shifted %q6_scale_index
+%q6_scale_bits  = OpBitcast %int %q6_scale_word
+%q6_scale       = OpBitFieldSExtract %int %q6_scale_bits %zero %eight
+%q6_scaled      = OpIMul %int %q6_centered %q6_scale
+%q6_scaled_f32  = OpConvertSToF %float %q6_scaled
+%q6_delta_index = OpIAdd %uint %q6_base %head_q6_delta
+%q6_delta_word  = OpFunctionCall %uint %read_shifted %q6_delta_index
+%q6_deltas      = OpExtInst %vec2 %glsl UnpackHalf2x16 %q6_delta_word
+%q6_delta       = OpCompositeExtract %float %q6_deltas 0
+%q6_weight      = OpFMul %float %q6_scaled_f32 %q6_delta
+                  OpReturnValue %q6_weight
+                  OpFunctionEnd
+
+%project        = OpFunction %void None %project_type
+%weight_bits    = OpFunctionParameter %uint
+%block_bytes    = OpFunctionParameter %uint
+%start          = OpLabel
+%invocation     = OpLoad %uvec3 %group_id
+%lane           = OpLoad %uint %local_id
+%group_x        = OpCompositeExtract %uint %invocation 0
+%position       = OpCompositeExtract %uint %invocation 1
+%group_z        = OpCompositeExtract %uint %invocation 2
+%grid           = OpLoad %uvec3 %num_groups
+%grid_x         = OpCompositeExtract %uint %grid 0
+%row_base       = OpIMul %uint %grid_x %group_z
+%row            = OpIAdd %uint %row_base %group_x
+%num_rows       = OpAccessChain %ptr_dimension %dimensions %zero
+%rows           = OpLoad %uint %num_rows
+%valid_row      = OpULessThan %bool %row %rows
+                  OpSelectionMerge %finish None
+                  OpBranchConditional %valid_row %valid_group %finish
+
+; Todos os membros do grupo testam a mesma linha antes das barreiras.
+%valid_group    = OpLabel
+%is_q5          = OpIEqual %bool %weight_bits %five
+%is_q6          = OpIEqual %bool %weight_bits %six
+%num_cols       = OpAccessChain %ptr_dimension %dimensions %one
+%cols           = OpLoad %uint %num_cols
+%groups         = OpUDiv %uint %cols %group_size
+%blocks         = OpShiftRightLogical %uint %groups %three
+%row_bytes      = OpIMul %uint %blocks %block_bytes
+%row_start      = OpIMul %uint %row %row_bytes
+%matrix_bytes   = OpIMul %uint %rows %row_bytes
+%padded_bytes   = OpIAdd %uint %matrix_bytes %three
+%matrix_words   = OpShiftRightLogical %uint %padded_bytes %two
+%vector_offset  = OpIMul %uint %position %cols
+%vector_start   = OpIAdd %uint %matrix_words %vector_offset
+%my_partial     = OpAccessChain %ptr_partial %shared %lane
+                  OpBranch %dot_loop
+
+%dot_loop       = OpLabel
+%group          = OpPhi %uint %zero %valid_group %next_group %group_next
+%sum            = OpPhi %float %zero_f32 %valid_group %new_sum %group_next
+%inside         = OpULessThan %bool %group %groups
+                  OpLoopMerge %prepare_reduce %group_next None
+                  OpBranchConditional %inside %dot %prepare_reduce
+
+%dot            = OpLabel
+%block          = OpShiftRightLogical %uint %group %three
+%subgroup       = OpBitwiseAnd %uint %group %seven
+%block_offset   = OpIMul %uint %block %block_bytes
+%block_start    = OpIAdd %uint %row_start %block_offset
+                  OpSelectionMerge %weight_ready None
+                  OpBranchConditional %is_q6 %choose_q6 %choose_q45
+
+%choose_q45     = OpLabel
+%weight_q45     = OpFunctionCall %float %unpack_q45 %block_start %subgroup %lane %is_q5
+                  OpBranch %weight_ready
+
+%choose_q6      = OpLabel
+%weight_q6      = OpFunctionCall %float %unpack_q6 %block_start %subgroup %lane
+                  OpBranch %weight_ready
+
+%weight_ready   = OpLabel
+%weight         = OpPhi %float %weight_q45 %choose_q45 %weight_q6 %choose_q6
+%block_col      = OpIMul %uint %group %group_size
+%column         = OpIAdd %uint %block_col %lane
+%vector_index   = OpIAdd %uint %vector_start %column
+%vector_addr    = OpAccessChain %ptr_word %input %zero %vector_index
+%x_bits         = OpLoad %uint %vector_addr
+%x              = OpBitcast %float %x_bits
+%product        = OpFMul %float %weight %x
+%new_sum        = OpFAdd %float %sum %product
+                  OpBranch %group_next
+
+%group_next     = OpLabel
+%next_group     = OpIAdd %uint %group %one
+                  OpBranch %dot_loop
+
+%prepare_reduce = OpLabel
+                  OpStore %my_partial %sum
+                  OpBranch %reduce_loop
+
+%reduce_loop    = OpLabel
+%stride         = OpPhi %uint %half_group %prepare_reduce %next_stride %reduce_next
+%reduce_pending = OpINotEqual %bool %stride %zero
+                  OpLoopMerge %write_row %reduce_next None
+                  OpBranchConditional %reduce_pending %reduce_stage %write_row
+
+%reduce_stage   = OpLabel
+                  OpControlBarrier %two %two %shared_order
+%pair_active    = OpULessThan %bool %lane %stride
+                  OpSelectionMerge %reduce_merge None
+                  OpBranchConditional %pair_active %reduce_pair %reduce_merge
+
+%reduce_pair    = OpLabel
+%partner        = OpIAdd %uint %lane %stride
+%partner_addr   = OpAccessChain %ptr_partial %shared %partner
+%part_a         = OpLoad %float %my_partial
+%part_b         = OpLoad %float %partner_addr
+%part_sum       = OpFAdd %float %part_a %part_b
+                  OpStore %my_partial %part_sum
+                  OpBranch %reduce_merge
+
+%reduce_merge   = OpLabel
+                  OpBranch %reduce_next
+
+%reduce_next    = OpLabel
+%next_stride    = OpShiftRightLogical %uint %stride %one
+                  OpBranch %reduce_loop
+
+%write_row      = OpLabel
+%is_first_lane  = OpIEqual %bool %lane %zero
+                  OpSelectionMerge %finish_group None
+                  OpBranchConditional %is_first_lane %store %finish_group
+
+%store          = OpLabel
+%total          = OpLoad %float %my_partial
+%result_offset  = OpIMul %uint %position %rows
+%result_index   = OpIAdd %uint %result_offset %row
+%result_addr    = OpAccessChain %ptr_result %output %zero %result_index
+                  OpStore %result_addr %total
+                  OpBranch %finish_group
+
+%finish_group   = OpLabel
+                  OpBranch %finish
+
+%finish         = OpLabel
+                  OpReturn
+                  OpFunctionEnd

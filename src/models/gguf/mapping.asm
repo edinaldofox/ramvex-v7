@@ -4,8 +4,8 @@ default rel
 %include "gguf.inc"
 %include "linux.inc"
 
-extern gguf_validate_mapping
-global gguf_map_fd:function, gguf_unmap:function
+extern gguf_validate_mapping, gguf_inspect_mapping
+global gguf_map_fd:function, gguf_map_metadata_fd:function, gguf_unmap:function
 
 section .text
 
@@ -14,6 +14,13 @@ section .text
 ; e permanece sob posse do chamador. Exige posse exclusiva do descritor.
 ; Preserva os registradores não voláteis conforme SysV AMD64.
 gguf_map_fd:
+    lea rdx, [gguf_validate_mapping]
+    jmp map_fd_impl
+
+; Mesma ABI. Valida somente o cabeçalho e os metadados.
+gguf_map_metadata_fd:
+    lea rdx, [gguf_inspect_mapping]
+map_fd_impl:
     test rdi, rdi
     jz .invalid
     test dil, 7
@@ -28,6 +35,7 @@ gguf_map_fd:
     sub rsp, STAT_SIZE + 8
     mov rbx, rdi
     mov r12d, esi
+    mov [rsp + STAT_SIZE], rdx
     mov edi, r12d
     mov rsi, rsp
     mov eax, SYS_fstat
@@ -56,7 +64,7 @@ gguf_map_fd:
     mov rdi, rbx
     mov rsi, r13
     mov rdx, r14
-    call gguf_validate_mapping
+    call [rsp + STAT_SIZE]
     test rax, rax
     jz .return
 

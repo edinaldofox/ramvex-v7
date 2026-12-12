@@ -5,7 +5,7 @@ default rel
 %include "structures.inc"
 
 extern arena_init, arena_alloc, arena_destroy, arena_checkpoint, arena_rollback
-extern matvec_f32_scalar
+extern matvec_f32_scalar, matvec_q8_0_scalar
 global _start
 
 SENTINEL equ 0x5a5aa5a5
@@ -55,7 +55,34 @@ large_matrix: dd 1.0, 0x7f7fffff
 rounding_matrix: dd 1.0, 0x33800000
 unit_vector: dd 1.0, 1.0
 caller_mxcsr: dd 0x4000
-passed: db "RAMVEX: testes do matvec escalar passaram", 10
+q8_reference:
+    dd -64.0, 63.5, -1.0
+    times 29 dd 0.0
+    dd -1.0, 2.0
+    times 30 dd 0.0
+    dd 0.000003814697265625, -0.00000762939453125
+    times 30 dd 0.0
+    dd 0.000060975551605224609375, -0.000060975551605224609375
+    times 30 dd 0.0
+align 4
+    db 0
+q8_matrix:
+    dw 0x3800
+    db -128, 127, -2
+    times 29 db 0
+    dw 0xb400
+    db 4, -8
+    times 30 db 0
+    dw 0x0001
+    db 64, -128
+    times 30 db 0
+q8_last_block:
+    dw 0x83ff
+    db -1, 1
+    times 30 db 0
+q8_matrix_bytes equ $ - q8_matrix
+q8_last_scale_offset equ q8_last_block - q8_matrix
+passed: db "RAMVEX: testes do matvec escalar FP32 e Q8_0 passaram", 10
 passed_len equ $ - passed
 
 section .data
@@ -65,6 +92,11 @@ output: times 3 dd SENTINEL
 guard_after: dd SENTINEL
 alias_vector: dd 2.0, -1.0, 0.5
 alias_matrix: dd 1.0, 2.0, 3.0, -4.0, 0.5, 2.0, 0.0, -2.0, 8.0
+q8_vector:
+    %rep 2
+        dd 2.0, -1.0, 0.5
+        times 29 dd 0.0
+    %endrep
 
 section .bss
 alignb 8
@@ -72,6 +104,8 @@ worker_arena: resb Arena_size
 small_arena: resb Arena_size
 original_mxcsr: resd 1
 restored_mxcsr: resd 1
+q8_expected: resd 2
+q8_invalid: resb q8_matrix_bytes
 
 section .text
 _start:
@@ -254,6 +288,75 @@ _start:
     call matvec_f32_scalar
     check_eq rax, 0
     check_eq dword [r12], 0x3fc00000
+    check_eq qword [worker_arena + Arena.cursor], 4
+    check_eq qword [worker_arena + Arena.checkpoint], ARENA_NO_CHECKPOINT
+
+    set_case "Q8_0 com dois blocos por linha, escalas subnormais e saída sobre X"
+    matvec_args q8_expected, q8_reference, q8_vector, 2, 64
+    call matvec_f32_scalar
+    check_eq rax, 0
+    matvec_args q8_vector, q8_matrix, q8_vector, 2, 64
+    call matvec_q8_0_scalar
+    check_eq rax, 0
+    mov rax, [q8_expected]
+    check_eq qword [q8_vector], rax
+    check_eq dword [q8_vector + 8], 0x3f000000
+
+    set_case "geometria, endereços, espaço e posse em Q8_0"
+    mov dword [output], SENTINEL
+    matvec_args output, q8_matrix, q8_vector, 2, 16
+    call matvec_q8_0_scalar
+    check_eq rax, -EINVAL
+    matvec_args output, q8_matrix, q8_vector + 1, 2, 64
+    call matvec_q8_0_scalar
+    check_eq rax, -EINVAL
+    matvec_args output, q8_matrix, q8_vector, 1 << 62, 32
+    call matvec_q8_0_scalar
+    check_eq rax, -EOVERFLOW
+    matvec_args output, q8_matrix, q8_vector, 1, 1 << 62
+    call matvec_q8_0_scalar
+    check_eq rax, -EOVERFLOW
+    matvec_args output, q8_matrix, q8_vector, 2, 64
+    mov rdx, -34
+    call matvec_q8_0_scalar
+    check_eq rax, -EOVERFLOW
+    matvec_args output, q8_matrix, q8_vector, 4, 32
+    call matvec_q8_0_scalar
+    check_eq rax, -ENOSPC
+    lea rdi, [worker_arena]
+    call arena_checkpoint
+    check_eq rax, 0
+    matvec_args output, q8_matrix, q8_vector, 2, 64
+    call matvec_q8_0_scalar
+    check_eq rax, -EBUSY
+    check_eq qword [worker_arena + Arena.checkpoint], 4
+    lea rdi, [worker_arena]
+    call arena_rollback
+    check_eq rax, 0
+    check_untouched
+
+    set_case "Q8_0 descarta a saída após falha na última escala ou na ativação"
+    lea rsi, [q8_matrix]
+    lea rdi, [q8_invalid]
+    mov ecx, q8_matrix_bytes
+    rep movsb
+    ldmxcsr [caller_mxcsr]
+    mov word [q8_invalid + q8_last_scale_offset], 0x7e01
+    matvec_args output, q8_invalid, q8_vector, 2, 64
+    call matvec_q8_0_scalar
+    check_eq rax, -ERANGE
+    mov word [q8_invalid + q8_last_scale_offset], 0xfc00
+    matvec_args output, q8_invalid, q8_vector, 2, 64
+    call matvec_q8_0_scalar
+    check_eq rax, -ERANGE
+    mov dword [q8_vector], 0x7f7fffff
+    matvec_args output, q8_matrix, q8_vector, 2, 64
+    call matvec_q8_0_scalar
+    check_eq rax, -ERANGE
+    stmxcsr [restored_mxcsr]
+    ldmxcsr [original_mxcsr]
+    check_eq dword [restored_mxcsr], 0x4000
+    check_untouched
     check_eq qword [worker_arena + Arena.cursor], 4
     check_eq qword [worker_arena + Arena.checkpoint], ARENA_NO_CHECKPOINT
     lea rdi, [worker_arena]

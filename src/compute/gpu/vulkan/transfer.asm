@@ -11,28 +11,29 @@ extern vkEndCommandBuffer, vkResetFences, vkQueueSubmit, vkWaitForFences
 extern vkFlushMappedMemoryRanges, vkInvalidateMappedMemoryRanges
 extern vkDeviceWaitIdle, vkDestroyFence, vkDestroyCommandPool
 extern vkUnmapMemory, vkDestroyBuffer, vkFreeMemory, vkDestroyDevice, vkDestroyInstance
+extern vkGetPhysicalDeviceProperties
 global vk_transfer_init:function, vk_transfer_submit:function
+global vk_transfer_init_on_device:function
 global vk_transfer_collect:function, vk_transfer_destroy:function
+global vkt_init_compute_buffers:function, vkt_flush_upload:function, vkt_flush_upload_from:function
+global vkt_init_compute_workspace:function
+global vkt_flush_buffer:function, vkt_invalidate_buffer:function, vkt_destroy_buffer:function
+global vkt_begin_commands:function, vkt_submit_commands:function, vkt_record_host_read:function
+global vkt_collect_f32:function, vkt_wait_idle:function, vkt_destroy_resources:function
 
 COMMAND_RESULT equ VkCommandBufferAllocateInfo_size
 COMMAND_FRAME_SIZE equ COMMAND_RESULT + 16
-
-section .rodata
-align 8
-host_read_barrier:
-    dd VK_STRUCTURE_TYPE_MEMORY_BARRIER, 0
-    dq 0
-    dd VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT
 
 section .text
 
 ; Usa o espaço de chamadas em rsp. Os buffers têm mapas integrais distintos,
 ; o que permite usar offset zero e VK_WHOLE_SIZE também em memória não coerente.
-%macro vkt_sync_mapping 2
+%macro vkt_sync_mapping 2-4 0,VK_WHOLE_SIZE
     vkt_init_info rsp, VkMappedMemoryRange, VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE
     mov rax, [rbx + %1 + VulkanTransferBuffer.memory]
     mov [rsp + VkMappedMemoryRange.memory], rax
-    mov qword [rsp + VkMappedMemoryRange.size], VK_WHOLE_SIZE
+    mov qword [rsp + VkMappedMemoryRange.offset], %3
+    mov qword [rsp + VkMappedMemoryRange.size], %4
     mov rdi, [rbx + VulkanTransfer.device]
     mov esi, 1
     mov rdx, rsp
@@ -43,38 +44,143 @@ section .text
 ; rax = VkResult ou -errno. Adquire dispositivo, buffers, comandos e fence.
 ; O chamador detém posse exclusiva; os registradores SysV não voláteis são preservados.
 vk_transfer_init:
+    xor ecx, ecx
+    mov r8d, VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT
+    jmp init_copy_buffers
+
+; Mesma ABI de cópia, EDX = índice na enumeração de GPUs com compute.
+vk_transfer_init_on_device:
+    mov ecx, edx
+    mov r8d, VK_QUEUE_COMPUTE_BIT
+init_copy_buffers:
+    xor r11d, r11d
+    xor eax, eax
+    xor r10d, r10d
+    xor edx, edx
+    mov r9, rsi
+    cmp rsi, VKT_MAX_CAPACITY
+    ja init_on_queue_mask.too_large
+    jmp init_on_queue_mask
+
+; rdi = contexto zerado, rsi/rdx = bytes de upload/download, ecx = GPU,
+; r9 = contexto proprietário opcional da fila e do dispositivo.
+; Upload zero reserva apenas o buffer de trabalho.
+; Confere o limite de descritor do dispositivo antes de alocar os buffers.
+vkt_init_compute_buffers:
+    xor r11d, r11d
+    xor eax, eax
+    mov r10, r9
+    mov r9, rdx
+    jmp init_compute
+
+; rdi = contexto, rsi = bytes mínimos, rdx = bytes preferidos, ecx = GPU.
+; r8 = alvo reduzido em bytes. Se o preferido exceder o limite, usa o
+; menor entre o alvo reduzido e o limite de armazenamento alinhado.
+vkt_init_compute_workspace:
+    mov r11, rsi
+    mov rax, r8
+    xor esi, esi
+    xor r10d, r10d
+    mov r9, rdx
+init_compute:
+    mov edx, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+    mov r8d, VK_QUEUE_COMPUTE_BIT
+init_on_queue_mask:
     test rdi, rdi
     jz .invalid
     test dil, 7
     jnz .invalid
-    test rsi, rsi
+    test r10b, 7
+    jnz .invalid
+    cmp rdi, r10
+    je .invalid
+    test r9, r9
     jz .invalid
-    cmp qword [rdi + VulkanTransfer.capacity], 0
+    cmp qword [rdi + VulkanTransfer.download_capacity], 0
     jne .busy
-    cmp rsi, VKT_MAX_CAPACITY
-    ja .too_large
-
     push rbx
     push r12
     push r13
+    push r14
+    push r15
+    sub rsp, 16
     mov rbx, rdi
     mov r12, rsi
+    mov r13, r10
+    mov r14d, edx
+    mov r15, r9
+    mov [rsp], r11
+    mov [rsp + 8], rax
+    mov esi, r8d
+    mov edx, ecx
+    test r13, r13
+    jnz .shared
     call vkt_open_device
     test eax, eax
     jnz .cleanup
+    jmp .opened
+.shared:
+    cmp dword [r13 + VulkanTransfer.device_lost], 0
+    jne .lost
+    cmp qword [r13 + VulkanTransfer.device], 0
+    jne .borrow
+    mov rdi, r13
+    call vkt_open_device
+    test eax, eax
+    jnz .cleanup_owner
+.borrow:
+    mov [rbx + VulkanTransfer.shared_device], r13
+    ; Copia os handles emprestados, a família da fila e a identidade da GPU.
+    mov rsi, r13
+    mov rdi, rbx
+    mov ecx, VulkanTransfer.command_pool / 8
+    rep movsq
+    lea rsi, [r13 + VulkanTransfer.queue_family]
+    lea rdi, [rbx + VulkanTransfer.queue_family]
+    mov ecx, (VulkanTransfer.shared_device - VulkanTransfer.queue_family) / 4
+    rep movsd
+.opened:
+    test r14d, r14d
+    jz .upload
+    mov rdi, [rbx + VulkanTransfer.physical_device]
+    mov rsi, r12
+    cmp rsi, r15
+    cmovb rsi, r15
+    call check_storage_range
+    test eax, eax
+    jz .upload
+    mov rcx, [rsp]
+    test rcx, rcx
+    jz .cleanup
+    and edx, -4
+    cmp rcx, rdx
+    ja .cleanup
+    mov r15, [rsp + 8]
+    cmp r15, rdx
+    cmova r15, rdx
 
+.upload:
+    test r12, r12
+    jz .download
     mov rdi, rbx
     lea rsi, [rbx + VulkanTransfer.upload]
     mov rdx, r12
     mov ecx, VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+    test r14d, r14d
+    cmovnz ecx, r14d
+    xor r8d, r8d
     call vkt_create_buffer
     test eax, eax
     jnz .cleanup
 
+.download:
     mov rdi, rbx
     lea rsi, [rbx + VulkanTransfer.download]
-    mov rdx, r12
+    mov rdx, r15
     mov ecx, VK_BUFFER_USAGE_TRANSFER_DST_BIT
+    test r14d, r14d
+    cmovnz ecx, r14d
+    mov r8d, VK_MEMORY_PROPERTY_HOST_CACHED_BIT
     call vkt_create_buffer
     test eax, eax
     jnz .cleanup
@@ -84,14 +190,28 @@ vk_transfer_init:
     test eax, eax
     jnz .cleanup
     mov [rbx + VulkanTransfer.capacity], r12
+    mov [rbx + VulkanTransfer.download_capacity], r15
     jmp .return
 .cleanup:
+    vkt_record_device_lost rbx
     mov r13d, eax
     mov rdi, rbx
-    call destroy_resources
+    call vkt_destroy_resources
     mov eax, r13d
+    jmp .return
+.cleanup_owner:
+    mov r14d, eax
+    mov rdi, r13
+    call vkt_destroy_resources
+    mov eax, r14d
+    jmp .return
+.lost:
+    mov eax, VK_ERROR_DEVICE_LOST
 .return:
     movsxd rax, eax
+    add rsp, 16
+    pop r15
+    pop r14
     pop r13
     pop r12
     pop rbx
@@ -104,6 +224,22 @@ vk_transfer_init:
     ret
 .too_large:
     mov rax, -ENOSPC
+    ret
+
+; rdi = dispositivo físico, rsi = maior faixa requerida. EDX = limite.
+check_storage_range:
+    push rbx
+    sub rsp, VkPhysicalDeviceProperties_size + 8
+    mov rbx, rsi
+    mov rsi, rsp
+    call vkGetPhysicalDeviceProperties wrt ..plt
+    mov edx, [rsp + VkPhysicalDeviceProperties.limits + VkPhysicalDeviceLimits.maxStorageBufferRange]
+    xor eax, eax
+    mov ecx, -ENOSPC
+    cmp rbx, rdx
+    cmova eax, ecx
+    add rsp, VkPhysicalDeviceProperties_size + 8
+    pop rbx
     ret
 
 ; rdi = contexto em inicialização. eax = VkResult.
@@ -165,8 +301,7 @@ vk_transfer_submit:
     jnz .invalid
     cmp qword [rdi + VulkanTransfer.capacity], 0
     je .invalid
-    cmp dword [rdi + VulkanTransfer.device_lost], 0
-    jne .lost
+    vkt_check_device_lost rdi, .lost
     cmp qword [rdi + VulkanTransfer.pending_length], 0
     jne .busy
     test rsi, rsi
@@ -181,28 +316,20 @@ vk_transfer_submit:
 
     push rbx
     push r12
-    sub rsp, VkSubmitInfo_size
+    sub rsp, VkBufferCopy_size
     mov rbx, rdi
     mov r12, rdx
     mov rdi, [rbx + VulkanTransfer.upload + VulkanTransferBuffer.mapped]
     mov rcx, r12
     rep movsb
-    vkt_sync_mapping VulkanTransfer.upload, vkFlushMappedMemoryRanges
+    mov rdi, rbx
+    call vkt_flush_upload
     test eax, eax
     jnz .return
 
-    mov rdi, [rbx + VulkanTransfer.device]
-    mov rsi, [rbx + VulkanTransfer.command_pool]
-    xor edx, edx
-    call vkResetCommandPool wrt ..plt
-    test eax, eax
-    jnz .return
-
-    vkt_init_info rsp, VkCommandBufferBeginInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
-    mov dword [rsp + VkCommandBufferBeginInfo.flags], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
-    mov rdi, [rbx + VulkanTransfer.command_buffer]
-    mov rsi, rsp
-    call vkBeginCommandBuffer wrt ..plt
+    mov rdi, rbx
+    mov esi, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    call vkt_begin_commands
     test eax, eax
     jnz .return
 
@@ -216,49 +343,19 @@ vk_transfer_submit:
     mov r8, rsp
     call vkCmdCopyBuffer wrt ..plt
 
-    ; A barreira torna as escritas da cópia visíveis à leitura da CPU.
-    mov qword [rsp], 0
-    mov qword [rsp + 8], 0
-    mov qword [rsp + 16], 0
-    mov qword [rsp + 24], 0
-    mov rdi, [rbx + VulkanTransfer.command_buffer]
+    mov rdi, rbx
     mov esi, VK_PIPELINE_STAGE_TRANSFER_BIT
-    mov edx, VK_PIPELINE_STAGE_HOST_BIT
-    xor ecx, ecx
-    mov r8d, 1
-    lea r9, [host_read_barrier]
-    call vkCmdPipelineBarrier wrt ..plt
+    mov edx, VK_ACCESS_TRANSFER_WRITE_BIT
+    call vkt_record_host_read
 
-    mov rdi, [rbx + VulkanTransfer.command_buffer]
-    call vkEndCommandBuffer wrt ..plt
-    test eax, eax
-    jnz .return
-    mov rdi, [rbx + VulkanTransfer.device]
-    mov esi, 1
-    lea rdx, [rbx + VulkanTransfer.fence]
-    call vkResetFences wrt ..plt
-    test eax, eax
-    jnz .return
-
-    vkt_init_info rsp, VkSubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO
-    mov dword [rsp + VkSubmitInfo.commandBufferCount], 1
-    lea rax, [rbx + VulkanTransfer.command_buffer]
-    mov [rsp + VkSubmitInfo.pCommandBuffers], rax
-    mov rdi, [rbx + VulkanTransfer.queue]
-    mov esi, 1
-    mov rdx, rsp
-    mov rcx, [rbx + VulkanTransfer.fence]
-    call vkQueueSubmit wrt ..plt
-    test eax, eax
-    jnz .return
-    mov [rbx + VulkanTransfer.pending_length], r12
+    mov rdi, rbx
+    mov rsi, r12
+    xor edx, edx
+    call vkt_submit_commands
 .return:
-    cmp eax, VK_ERROR_DEVICE_LOST
-    jne .restore
-    mov dword [rbx + VulkanTransfer.device_lost], 1
-.restore:
+    vkt_record_device_lost rbx
     movsxd rax, eax
-    add rsp, VkSubmitInfo_size
+    add rsp, VkBufferCopy_size
     pop r12
     pop rbx
     ret
@@ -278,18 +375,152 @@ vk_transfer_submit:
     mov rax, -EOVERFLOW
     ret
 
+; Estas rotinas internas usam um contexto de posse exclusiva.
+; rdi = contexto. eax = VkResult. O chamador já preencheu o mapa de upload.
+vkt_flush_upload:
+    xor esi, esi
+; rsi = início alinhado a nonCoherentAtomSize dentro da alocação.
+vkt_flush_upload_from:
+    push rbx
+    sub rsp, 48
+    mov rbx, rdi
+    vkt_sync_mapping VulkanTransfer.upload, vkFlushMappedMemoryRanges, rsi
+    add rsp, 48
+    pop rbx
+    ret
+
+; rdi = contexto, rsi = buffer mapeado, rdx = tamanho a partir de zero.
+; O tamanho é múltiplo de nonCoherentAtomSize ou VK_WHOLE_SIZE.
+vkt_flush_buffer:
+    lea r9, [flush_buffer_range]
+    jmp sync_buffer_range
+
+; Mesma ABI, após a fence que confirma as escritas do dispositivo.
+vkt_invalidate_buffer:
+    lea r9, [invalidate_buffer_range]
+sync_buffer_range:
+    sub rsp, VkMappedMemoryRange_size
+    mov r8, rdi
+    vkt_init_info rsp, VkMappedMemoryRange, VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE
+    mov rax, [rsi + VulkanTransferBuffer.memory]
+    mov [rsp + VkMappedMemoryRange.memory], rax
+    mov [rsp + VkMappedMemoryRange.size], rdx
+    mov rdi, [r8 + VulkanTransfer.device]
+    mov esi, 1
+    mov rdx, rsp
+    call r9
+    add rsp, VkMappedMemoryRange_size
+    ret
+flush_buffer_range:
+    jmp vkFlushMappedMemoryRanges wrt ..plt
+invalidate_buffer_range:
+    jmp vkInvalidateMappedMemoryRanges wrt ..plt
+
+; rdi = contexto sem trabalho pendente, esi = flags de gravação. eax = VkResult.
+vkt_begin_commands:
+    push rbx
+    sub rsp, VkCommandBufferBeginInfo_size + 16
+    mov rbx, rdi
+    mov [rsp + VkCommandBufferBeginInfo_size], esi
+    mov rdi, [rbx + VulkanTransfer.device]
+    mov rsi, [rbx + VulkanTransfer.command_pool]
+    xor edx, edx
+    call vkResetCommandPool wrt ..plt
+    test eax, eax
+    jnz .return
+    vkt_init_info rsp, VkCommandBufferBeginInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    mov eax, [rsp + VkCommandBufferBeginInfo_size]
+    mov [rsp + VkCommandBufferBeginInfo.flags], eax
+    mov rdi, [rbx + VulkanTransfer.command_buffer]
+    mov rsi, rsp
+    call vkBeginCommandBuffer wrt ..plt
+.return:
+    add rsp, VkCommandBufferBeginInfo_size + 16
+    pop rbx
+    ret
+
+; rdi = contexto gravando, esi = estágio produtor, edx = acesso de escrita.
+; Registra uma dependência de memória para a leitura pelo host.
+vkt_record_host_read:
+    sub rsp, 32 + VkMemoryBarrier_size
+    mov qword [rsp], 0
+    mov qword [rsp + 8], 0
+    mov qword [rsp + 16], 0
+    mov qword [rsp + 24], 0
+    lea r9, [rsp + 32]
+    mov qword [r9], VK_STRUCTURE_TYPE_MEMORY_BARRIER
+    mov qword [r9 + 8], 0
+    mov [r9 + VkMemoryBarrier.srcAccessMask], edx
+    mov dword [r9 + VkMemoryBarrier.dstAccessMask], VK_ACCESS_HOST_READ_BIT
+    mov rdi, [rdi + VulkanTransfer.command_buffer]
+    mov edx, VK_PIPELINE_STAGE_HOST_BIT
+    xor ecx, ecx
+    mov r8d, 1
+    call vkCmdPipelineBarrier wrt ..plt
+    add rsp, 32 + VkMemoryBarrier_size
+    ret
+
+; rdi = contexto, rsi = bytes de resultado, edx = 1 se a gravação já foi
+; concluída ou zero para finalizá-la. eax = VkResult. Publica a faixa
+; pendente somente após submeter a gravação.
+vkt_submit_commands:
+    push rbx
+    push r12
+    sub rsp, VkSubmitInfo_size
+    mov rbx, rdi
+    mov r12, rsi
+    test edx, edx
+    jnz .queue
+    mov rdi, [rbx + VulkanTransfer.command_buffer]
+    call vkEndCommandBuffer wrt ..plt
+    test eax, eax
+    jnz .return
+.queue:
+    mov rdi, [rbx + VulkanTransfer.device]
+    mov esi, 1
+    lea rdx, [rbx + VulkanTransfer.fence]
+    call vkResetFences wrt ..plt
+    test eax, eax
+    jnz .return
+    vkt_init_info rsp, VkSubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO
+    mov dword [rsp + VkSubmitInfo.commandBufferCount], 1
+    lea rax, [rbx + VulkanTransfer.command_buffer]
+    mov [rsp + VkSubmitInfo.pCommandBuffers], rax
+    mov rdi, [rbx + VulkanTransfer.queue]
+    mov esi, 1
+    mov rdx, rsp
+    mov rcx, [rbx + VulkanTransfer.fence]
+    call vkQueueSubmit wrt ..plt
+    test eax, eax
+    jnz .return
+    mov [rbx + VulkanTransfer.pending_length], r12
+.return:
+    add rsp, VkSubmitInfo_size
+    pop r12
+    pop rbx
+    ret
+
 ; rdi = contexto, rsi = destino gravável, rdx = capacidade do destino,
 ; rcx = timeout em ns. rax = VkResult ou -errno. Exige posse exclusiva.
 ; Copia a saída e libera a faixa somente depois da fence e da invalidação.
 vk_transfer_collect:
+    xor r8d, r8d
+    jmp collect_impl
+
+; Mesma ABI para resultado FP32. Uma saída não finita libera a faixa
+; já concluída, preserva o destino do chamador e retorna -ERANGE.
+vkt_collect_f32:
+    test sil, 3
+    jnz collect_impl.invalid
+    mov r8d, 1
+collect_impl:
     test rdi, rdi
     jz .invalid
     test dil, 7
     jnz .invalid
-    cmp qword [rdi + VulkanTransfer.capacity], 0
+    cmp qword [rdi + VulkanTransfer.download_capacity], 0
     je .invalid
-    cmp dword [rdi + VulkanTransfer.device_lost], 0
-    jne .lost
+    vkt_check_device_lost rdi, .lost
     mov rax, [rdi + VulkanTransfer.pending_length]
     test rax, rax
     jz .missing
@@ -302,9 +533,10 @@ vk_transfer_collect:
 
     push rbx
     push r12
-    sub rsp, VkMappedMemoryRange_size
+    sub rsp, VkMappedMemoryRange_size + 16
     mov rbx, rdi
     mov r12, rsi
+    mov [rsp + VkMappedMemoryRange_size], r8d
     mov r8, rcx
     mov rdi, [rbx + VulkanTransfer.device]
     mov esi, 1
@@ -317,18 +549,32 @@ vk_transfer_collect:
     test eax, eax
     jnz .return
 
-    mov rdi, r12
     mov rsi, [rbx + VulkanTransfer.download + VulkanTransferBuffer.mapped]
     mov rcx, [rbx + VulkanTransfer.pending_length]
+    cmp dword [rsp + VkMappedMemoryRange_size], 0
+    je .publish
+    xor edx, edx
+.check_finite:
+    mov eax, [rsi + rdx]
+    and eax, 0x7f800000
+    cmp eax, 0x7f800000
+    je .nonfinite
+    add rdx, 4
+    cmp rdx, rcx
+    jb .check_finite
+.publish:
+    mov rdi, r12
     rep movsb
     mov qword [rbx + VulkanTransfer.pending_length], 0
+    xor eax, eax
+    jmp .return
+.nonfinite:
+    mov qword [rbx + VulkanTransfer.pending_length], 0
+    mov eax, -ERANGE
 .return:
-    cmp eax, VK_ERROR_DEVICE_LOST
-    jne .restore
-    mov dword [rbx + VulkanTransfer.device_lost], 1
-.restore:
+    vkt_record_device_lost rbx
     movsxd rax, eax
-    add rsp, VkMappedMemoryRange_size
+    add rsp, VkMappedMemoryRange_size + 16
     pop r12
     pop rbx
     ret
@@ -358,20 +604,11 @@ vk_transfer_destroy:
     jnz .invalid
     push rbx
     mov rbx, rdi
-    cmp qword [rbx + VulkanTransfer.pending_length], 0
-    jne .wait
-    cmp dword [rbx + VulkanTransfer.device_lost], 0
-    je .cleanup
-.wait:
-    mov rdi, [rbx + VulkanTransfer.device]
-    call vkDeviceWaitIdle wrt ..plt
+    call vkt_wait_idle
     test eax, eax
-    jz .cleanup
-    cmp eax, VK_ERROR_DEVICE_LOST
-    jne .return
-.cleanup:
+    jnz .return
     mov rdi, rbx
-    call destroy_resources
+    call vkt_destroy_resources
     xor eax, eax
 .return:
     movsxd rax, eax
@@ -381,9 +618,27 @@ vk_transfer_destroy:
     mov rax, -EINVAL
     ret
 
+; rdi = contexto. eax = VkResult. VK_ERROR_DEVICE_LOST permite liberar.
+vkt_wait_idle:
+    cmp qword [rdi + VulkanTransfer.pending_length], 0
+    jne .wait
+    cmp dword [rdi + VulkanTransfer.device_lost], 0
+    je .idle
+.wait:
+    mov rdi, [rdi + VulkanTransfer.device]
+    sub rsp, 8
+    call vkDeviceWaitIdle wrt ..plt
+    add rsp, 8
+    cmp eax, VK_ERROR_DEVICE_LOST
+    jne .return
+.idle:
+    xor eax, eax
+.return:
+    ret
+
 ; rdi = contexto de posse exclusiva, com fila ociosa ou sem submissões.
 ; Libera os recursos adquiridos em ordem de dependência e zera o descritor.
-destroy_resources:
+vkt_destroy_resources:
     push rbx
     mov rbx, rdi
     cmp qword [rbx + VulkanTransfer.device], 0
@@ -404,10 +659,12 @@ destroy_resources:
 .buffers:
     lea rsi, [rbx + VulkanTransfer.download]
     mov rdi, [rbx + VulkanTransfer.device]
-    call destroy_buffer
+    call vkt_destroy_buffer
     lea rsi, [rbx + VulkanTransfer.upload]
     mov rdi, [rbx + VulkanTransfer.device]
-    call destroy_buffer
+    call vkt_destroy_buffer
+    cmp qword [rbx + VulkanTransfer.shared_device], 0
+    jne .clear
     mov rdi, [rbx + VulkanTransfer.device]
     xor esi, esi
     call vkDestroyDevice wrt ..plt
@@ -426,7 +683,7 @@ destroy_resources:
     ret
 
 ; rdi = VkDevice, rsi = buffer ocioso. Libera mapa, handle e memória.
-destroy_buffer:
+vkt_destroy_buffer:
     push rbx
     push r12
     sub rsp, 8

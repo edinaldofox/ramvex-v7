@@ -1,4 +1,6 @@
-# Matriz-vetor escalar FP32
+# Matriz-vetor escalar em CPU
+
+## Pesos FP32
 
 `matvec_f32_scalar` calcula `Y = A × X` em NASM x86-64. A matriz é contígua em ordem de linhas. Os vetores são contíguos e os três ponteiros FP32 exigem alinhamento de quatro bytes. O chamador fornece regiões válidas para `rows × cols` elementos em `A`, `cols` em `X` e `rows` em `Y`.
 
@@ -25,6 +27,12 @@ Cada linha acumula da primeira à última coluna com multiplicação e soma arre
 | `-ERANGE` | Uma linha produziu resultado não finito. |
 
 Esses erros preservam o conteúdo de `Y`. Um erro após abrir o checkpoint também restaura o cursor da arena.
+
+## Pesos GGUF Q8_0
+
+`matvec_q8_0_scalar` usa a mesma ABI, com `A` apontando para linhas compactas de blocos Q8_0. Cada bloco guarda uma escala FP16 little-endian e 32 inteiros de 8 bits com sinal. `cols` deve ser múltiplo de 32, e `A` precisa cobrir `rows × (cols / 32) × 34` bytes. O endereço de `A` aceita qualquer alinhamento. `X` e `Y` continuam em FP32 com alinhamento de quatro bytes. [Layout Q8_0 do GGML](https://github.com/ggml-org/ggml/blob/master/src/ggml-common.h#L2523-L2533)
+
+O kernel desquantiza cada peso em registradores, multiplica pela ativação e acumula na ordem das colunas com as mesmas regras do escalar FP32. Usa `rows × 4` bytes temporários, mais o preenchimento da arena. A escala pode ser negativa, zero ou subnormal. Escala ou resultado não finito retorna `-ERANGE` e preserva toda a saída. [Desquantização de referência do GGML](https://github.com/ggml-org/ggml/blob/master/src/ggml-quants.c#L2950-L2970)
 
 ## Atenção causal escalar FP32
 
