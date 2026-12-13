@@ -4,7 +4,14 @@
 %include "vulkan_matvec.inc"
 
 QGPU_LANES equ 32
+QGPU_ARGMAX_GROUPS equ 32           ; grupos × lanes = passo de 1024 no shader
+QGPU_ARGMAX_PARALLEL_MIN equ 8192
+QGPU_PAIR_MIN_ROWS equ 64
+QGPU_PAIR_MAX_COLS equ QGPU_LANES
+QGPU_ROPE_TABLE_MIN_LAYERS equ 4
+QGPU_ROPE_TABLE_MIN_DIM equ 128
 QGPU_SCORE_TILE equ 64
+QGPU_SCORE_INDIRECT_MIN equ 1024
 QGPU_READBACK equ 8
 QGPU_CONTROL equ 8
 QGPU_HEADER equ QGPU_READBACK + QGPU_CONTROL
@@ -23,6 +30,9 @@ QGPU_ACCUMULATE equ 9
 QGPU_CACHE_APPEND equ 10
 QGPU_TILE_SCORES equ 11
 QGPU_TILE_ATTEND equ 12
+QGPU_ARGMAX_MERGE equ 13
+QGPU_MATVEC_PAIR equ 14
+QGPU_NORM_CACHED equ 15
 
 ; A ABI de push constants corresponde a qwen3_full.spvasm.
 struc Qwen3GpuJob
@@ -64,7 +74,7 @@ struc Qwen3Gpu
  .weight_arena: resb Arena_size
  .weights: resq 1
  .weight_count: resd 1
- .padding: resd 1
+ .local_weights: resd 1
  .kv_arena: resb Arena_size
  .kv_groups: resq 1
  .kv_count: resd 1
@@ -87,6 +97,7 @@ struc Qwen3Gpu
  .up: resd 1
  .logits: resd 1
  .score_positions: resd 1
+ .indirect_scores: resq 1
 endstruc
 
 %endif

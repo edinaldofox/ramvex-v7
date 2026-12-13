@@ -24,6 +24,10 @@ def main():
     vulkan_modes = ("vulkan", "vulkan-decode", "vulkan-only")
     parser.add_argument("--baseline-backend", choices=vulkan_modes, default="vulkan")
     parser.add_argument("--candidate-backend", choices=vulkan_modes, default="vulkan")
+    parser.add_argument("--baseline-local-weights", action="store_true",
+                        help="mede a referência com pesos em memória local do dispositivo")
+    parser.add_argument("--candidate-local-weights", action="store_true",
+                        help="mede o candidato com pesos em memória local do dispositivo")
     parser.add_argument("--include-baseline-auto", action="store_true",
                         help="mede o modo automático do binário de referência")
     parser.add_argument("--include-baseline-avx2", action="store_true",
@@ -34,15 +38,21 @@ def main():
     args = parser.parse_args()
     if args.repetitions < 10 or args.prefix_length < 1:
         parser.error("use pelo menos 10 repetições e um prefixo positivo")
+    if args.baseline_local_weights and args.baseline_backend != "vulkan-only":
+        parser.error("--baseline-local-weights exige --baseline-backend vulkan-only")
+    if args.candidate_local_weights and args.candidate_backend != "vulkan-only":
+        parser.error("--candidate-local-weights exige --candidate-backend vulkan-only")
 
     count = 12
     prompt = (PROMPT * ((args.prefix_length + len(PROMPT) - 1) // len(PROMPT)))[:args.prefix_length]
     common = ["qwen3-generate", str(args.gguf), str(count), *map(str, prompt), "--timings", "--backend"]
     index = ["--gpu-index", args.gpu_index]
+    baseline_placement = ["--weights-device-local"] if args.baseline_local_weights else []
+    candidate_placement = ["--weights-device-local"] if args.candidate_local_weights else []
     commands = {
-        "baseline": ([args.baseline, *common, args.baseline_backend, *index],
+        "baseline": ([args.baseline, *common, args.baseline_backend, *index, *baseline_placement],
                      "vulkan-only" if args.baseline_backend == "vulkan-only" else "vulkan"),
-        "candidate": ([args.candidate, *common, args.candidate_backend, *index],
+        "candidate": ([args.candidate, *common, args.candidate_backend, *index, *candidate_placement],
                       "vulkan-only" if args.candidate_backend == "vulkan-only" else "vulkan"),
         "avx2": ([args.candidate, *common, "avx2"], "avx2"),
     }

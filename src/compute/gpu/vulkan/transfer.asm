@@ -18,7 +18,9 @@ global vk_transfer_collect:function, vk_transfer_destroy:function
 global vkt_init_compute_buffers:function, vkt_flush_upload:function, vkt_flush_upload_from:function
 global vkt_init_compute_workspace:function
 global vkt_flush_buffer:function, vkt_invalidate_buffer:function, vkt_destroy_buffer:function
+global vkt_flush_buffer_from:function
 global vkt_begin_commands:function, vkt_submit_commands:function, vkt_record_host_read:function
+global vkt_record_memory_barrier:function, vkt_wait_submission:function
 global vkt_collect_f32:function, vkt_wait_idle:function, vkt_destroy_resources:function
 
 COMMAND_RESULT equ VkCommandBufferAllocateInfo_size
@@ -71,6 +73,7 @@ vkt_init_compute_buffers:
     xor eax, eax
     mov r10, r9
     mov r9, rdx
+    mov edx, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
     jmp init_compute
 
 ; rdi = contexto, rsi = bytes mínimos, rdx = bytes preferidos, ecx = GPU.
@@ -82,8 +85,8 @@ vkt_init_compute_workspace:
     xor esi, esi
     xor r10d, r10d
     mov r9, rdx
+    mov edx, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
 init_compute:
-    mov edx, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
     mov r8d, VK_QUEUE_COMPUTE_BIT
 init_on_queue_mask:
     test rdi, rdi
@@ -180,6 +183,11 @@ init_on_queue_mask:
     mov ecx, VK_BUFFER_USAGE_TRANSFER_DST_BIT
     test r14d, r14d
     cmovnz ecx, r14d
+    test ecx, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+    jz .allocate_download
+    ; A capacidade publicada termina antes dos argumentos indiretos.
+    add rdx, VK_DISPATCH_INDIRECT_BYTES
+.allocate_download:
     mov r8d, VK_MEMORY_PROPERTY_HOST_CACHED_BIT
     call vkt_create_buffer
     test eax, eax
@@ -392,11 +400,15 @@ vkt_flush_upload_from:
 ; rdi = contexto, rsi = buffer mapeado, rdx = tamanho a partir de zero.
 ; O tamanho é múltiplo de nonCoherentAtomSize ou VK_WHOLE_SIZE.
 vkt_flush_buffer:
+    xor ecx, ecx
+; Mesma ABI, com RCX para o início alinhado a nonCoherentAtomSize.
+vkt_flush_buffer_from:
     lea r9, [flush_buffer_range]
     jmp sync_buffer_range
 
 ; Mesma ABI, após a fence que confirma as escritas do dispositivo.
 vkt_invalidate_buffer:
+    xor ecx, ecx
     lea r9, [invalidate_buffer_range]
 sync_buffer_range:
     sub rsp, VkMappedMemoryRange_size
@@ -404,6 +416,7 @@ sync_buffer_range:
     vkt_init_info rsp, VkMappedMemoryRange, VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE
     mov rax, [rsi + VulkanTransferBuffer.memory]
     mov [rsp + VkMappedMemoryRange.memory], rax
+    mov [rsp + VkMappedMemoryRange.offset], rcx
     mov [rsp + VkMappedMemoryRange.size], rdx
     mov rdi, [r8 + VulkanTransfer.device]
     mov esi, 1
@@ -442,6 +455,11 @@ vkt_begin_commands:
 ; rdi = contexto gravando, esi = estágio produtor, edx = acesso de escrita.
 ; Registra uma dependência de memória para a leitura pelo host.
 vkt_record_host_read:
+    mov ecx, VK_PIPELINE_STAGE_HOST_BIT
+    mov r8d, VK_ACCESS_HOST_READ_BIT
+; rdi = contexto, esi/edx = estágio/acesso de origem,
+; ecx/r8d = estágio/acesso de destino.
+vkt_record_memory_barrier:
     sub rsp, 32 + VkMemoryBarrier_size
     mov qword [rsp], 0
     mov qword [rsp + 8], 0
@@ -451,9 +469,9 @@ vkt_record_host_read:
     mov qword [r9], VK_STRUCTURE_TYPE_MEMORY_BARRIER
     mov qword [r9 + 8], 0
     mov [r9 + VkMemoryBarrier.srcAccessMask], edx
-    mov dword [r9 + VkMemoryBarrier.dstAccessMask], VK_ACCESS_HOST_READ_BIT
+    mov [r9 + VkMemoryBarrier.dstAccessMask], r8d
     mov rdi, [rdi + VulkanTransfer.command_buffer]
-    mov edx, VK_PIPELINE_STAGE_HOST_BIT
+    mov edx, ecx
     xor ecx, ecx
     mov r8d, 1
     call vkCmdPipelineBarrier wrt ..plt
@@ -500,6 +518,30 @@ vkt_submit_commands:
     pop rbx
     ret
 
+; rdi = contexto com submissão pendente, rsi = timeout. Confirma a
+; fence sem ler nenhum buffer. Em falha mantém a faixa em voo.
+vkt_wait_submission:
+    push rbx
+    mov rbx, rdi
+    call wait_for_fence
+    vkt_record_device_lost rbx
+    test eax, eax
+    jnz .return
+    mov qword [rbx + VulkanTransfer.pending_length], 0
+.return:
+    movsxd rax, eax
+    pop rbx
+    ret
+
+; rdi = contexto, rsi = timeout.
+wait_for_fence:
+    mov r8, rsi
+    lea rdx, [rdi + VulkanTransfer.fence]
+    mov rdi, [rdi + VulkanTransfer.device]
+    mov esi, 1
+    mov ecx, 1
+    jmp vkWaitForFences wrt ..plt
+
 ; rdi = contexto, rsi = destino gravável, rdx = capacidade do destino,
 ; rcx = timeout em ns. rax = VkResult ou -errno. Exige posse exclusiva.
 ; Copia a saída e libera a faixa somente depois da fence e da invalidação.
@@ -537,12 +579,9 @@ collect_impl:
     mov rbx, rdi
     mov r12, rsi
     mov [rsp + VkMappedMemoryRange_size], r8d
-    mov r8, rcx
-    mov rdi, [rbx + VulkanTransfer.device]
-    mov esi, 1
-    lea rdx, [rbx + VulkanTransfer.fence]
-    mov ecx, 1
-    call vkWaitForFences wrt ..plt
+    mov rdi, rbx
+    mov rsi, rcx
+    call wait_for_fence
     test eax, eax
     jnz .return
     vkt_sync_mapping VulkanTransfer.download, vkInvalidateMappedMemoryRanges

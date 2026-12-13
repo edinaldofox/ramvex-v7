@@ -19,8 +19,10 @@ extern qwen3_vulkan_enable, qwen3_vulkan_destroy
 extern qwen3_vulkan_enable_attention
 extern qwen3_gpu_init, qwen3_gpu_step, qwen3_gpu_destroy
 %define VULKAN_USAGE "vulkan|vulkan-decode|vulkan-only"
+%define GPU_WEIGHTS_USAGE " [--weights-device-local]"
 %else
 %define VULKAN_USAGE "vulkan"
+%define GPU_WEIGHTS_USAGE ""
 %endif
 
 OPTION_BACKEND equ 0
@@ -40,6 +42,7 @@ NOTICE_GPU_ATTN_OUT equ 13
 OPTION_VULKAN equ 14
 OPTION_VULKAN_DECODE equ 15
 OPTION_VULKAN_ONLY equ 16
+OPTION_LOCAL_WEIGHTS equ 17
 
 %macro gpu_projection_notice 3
     cmp qword [rsp + CliFrame.vulkan + Qwen3Vulkan.%1 + Qwen3VulkanProjection.completed], 0
@@ -93,7 +96,7 @@ endstruc
 frame_bytes equ (CliFrame_size + 15) & -16
 
 section .rodata
-usage: db "Uso: ramvex qwen3-generate <modelo.gguf> <quantidade> <id> [id ...] [--backend auto|cpu|avx2|", VULKAN_USAGE, "] [--gpu-index N] [--threads N] [--prefill batch|serial] [--timings]", 10
+usage: db "Uso: ramvex qwen3-generate <modelo.gguf> <quantidade> <id> [id ...] [--backend auto|cpu|avx2|", VULKAN_USAGE, "] [--gpu-index N] [--threads N] [--prefill batch|serial] [--timings]", GPU_WEIGHTS_USAGE, 10
 usage_len equ $ - usage
 timings_option: db "--timings", 0
 timings_option_len equ $ - timings_option
@@ -130,6 +133,8 @@ gpu_init_error_len equ $ - gpu_init_error
 gpu_fallback: db "Qwen3: projeção na CPU após falha ou indisponibilidade do Vulkan.", 10
 gpu_fallback_len equ $ - gpu_fallback
 %ifdef RAMVEX_WITH_VULKAN
+local_weights_option: db "--weights-device-local", 0
+local_weights_option_len equ $ - local_weights_option
 vulkan_decode_mode: db "vulkan-decode", 0
 vulkan_decode_mode_len equ $ - vulkan_decode_mode
 vulkan_only_mode: db "vulkan-only", 0
@@ -211,11 +216,23 @@ qwen3_generate_cli:
     lea rdi, [timings_option]
     mov ecx, timings_option_len
     repe cmpsb
-    jne .option_with_value
+    jne .option_local_weights
     bts dword [rsp + CliFrame.options], OPTION_TIMINGS
     jc .bad_options
     inc r14
     jmp .option
+.option_local_weights:
+%ifdef RAMVEX_WITH_VULKAN
+    mov rsi, [rbx + r14 * 8]
+    lea rdi, [local_weights_option]
+    mov ecx, local_weights_option_len
+    repe cmpsb
+    jne .option_with_value
+    bts dword [rsp + CliFrame.options], OPTION_LOCAL_WEIGHTS
+    jc .bad_options
+    inc r14
+    jmp .option
+%endif
 .option_with_value:
     lea rax, [r14 + 1]
     cmp rax, r15
@@ -330,6 +347,13 @@ qwen3_generate_cli:
     add r14, 2
     jmp .option
 .options_done:
+%ifdef RAMVEX_WITH_VULKAN
+    bt dword [rsp + CliFrame.options], OPTION_LOCAL_WEIGHTS
+    jnc .validate_gpu_index
+    bt dword [rsp + CliFrame.options], OPTION_VULKAN_ONLY
+    jnc .bad_options
+.validate_gpu_index:
+%endif
     bt dword [rsp + CliFrame.options], OPTION_GPU_INDEX
     jnc .quantity
     cmp qword [rsp + CliFrame.prefer_gpu], 0
@@ -576,6 +600,9 @@ qwen3_generate_cli:
     lea rsi, [rsp + CliFrame.model]
     mov rdx, [rsp + CliFrame.capacity]
     mov ecx, [rsp + CliFrame.gpu_index]
+    xor r8d, r8d
+    bt dword [rsp + CliFrame.options], OPTION_LOCAL_WEIGHTS
+    setc r8b
     call qwen3_gpu_init
     test rax, rax
     jnz .bad_gpu_only_init

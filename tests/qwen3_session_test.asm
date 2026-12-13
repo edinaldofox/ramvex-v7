@@ -104,6 +104,8 @@ _start:
     mov al, [rsi]
     cmp al, 'x'
     je .only_gpu
+    cmp al, 'w'
+    je .local_gpu_weights
     cmp al, 'z'
     je .gpu_long
     cmp al, 'v'
@@ -134,6 +136,11 @@ _start:
     cmp byte [rsi + 1], 0
     jne .fail
     mov byte [gpu_full], 1
+    jmp .open
+.local_gpu_weights:
+    cmp byte [rsi + 1], 0
+    jne .fail
+    mov byte [gpu_full], 2
     jmp .open
 .single_argument:
 %else
@@ -532,6 +539,9 @@ _start:
     lea rsi, [model]
     mov edx, [gpu_full_positions]
     xor ecx, ecx
+    xor r8d, r8d
+    cmp byte [gpu_full], 2
+    sete r8b
     call qwen3_gpu_init
     test rax, rax
     jnz .fail

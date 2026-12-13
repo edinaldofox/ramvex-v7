@@ -6,6 +6,9 @@ global vkWaitForFences:function
 %ifdef REQUIRE_BATCH
 global vkCmdDispatch:function
 %endif
+%ifdef REQUIRE_BATCHED_COPY
+global vkCmdCopyBuffer:function
+%endif
 %ifndef TIMEOUT_CALL
 %define TIMEOUT_CALL 2
 %endif
@@ -18,6 +21,9 @@ symbol: db "vkWaitForFences", 0
 %ifdef REQUIRE_BATCH
 dispatch_symbol: db "vkCmdDispatch", 0
 %endif
+%ifdef REQUIRE_BATCHED_COPY
+copy_symbol: db "vkCmdCopyBuffer", 0
+%endif
 
 section .bss
 calls: resd 1
@@ -27,6 +33,9 @@ failed_fence: resq 1
 %endif
 %ifdef REQUIRE_BATCH
 dispatches: resd 1
+%endif
+%ifdef REQUIRE_BATCHED_COPY
+copies: resd 1
 %endif
 
 section .text
@@ -63,15 +72,41 @@ vkWaitForFences:
     jz .unexpected
     jmp rax
 .timeout:
+%ifdef REQUIRE_BATCHED_COPY
+    cmp dword [copies], 2
+    jb .unexpected
+%endif
 %ifdef ALLOW_OTHER_FENCE
     mov [failed_fence], rax
 %endif
     mov eax, WAIT_ERROR
     ret
 .unexpected:
-    mov eax, 60
+    mov eax, 231                     ; exit_group inclui threads do driver
     mov edi, 77
     syscall
+
+%ifdef REQUIRE_BATCHED_COPY
+; Exige várias cópias gravadas antes da primeira espera de transferência.
+vkCmdCopyBuffer:
+    inc dword [copies]
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push r8
+    mov rdi, -1
+    lea rsi, [copy_symbol]
+    call dlsym wrt ..plt
+    pop r8
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    test rax, rax
+    jz vkWaitForFences.unexpected
+    jmp rax
+%endif
 
 %ifdef REQUIRE_BATCH
 ; O segundo despacho deve abranger mais de uma posição antes do timeout.

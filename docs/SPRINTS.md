@@ -1176,3 +1176,285 @@ docker compose --profile vulkan run --rm --no-deps -T \
       cmp "$base/$model-cpu.out" "$base/$model-vulkan.out"
     done'
 ```
+
+## Sprint 60 · Pesos em memória local Vulkan
+
+- [x] Adicionar `--weights-device-local` ao Qwen3 `vulkan-only`. Alocar os pesos compactados em `DEVICE_LOCAL` e carregá-los por uma área de envio de até 16 MiB. Confirmar cada fence antes de reutilizar essa área, encadear as escritas de transferência com as leituras compute e liberar o envio antes de alocar o cache K/V.
+- [x] Conferir, na Radeon integrada, a alocação de 26.136.672 bytes no tipo 0, heap 1, com propriedade `DEVICE_LOCAL` e sem `HOST_VISIBLE`. A gravação fez duas cópias, de 16.777.216 e 9.359.456 bytes, nos offsets 0 e 16.777.216. A área de envio usou o tipo 2, heap 0, com `HOST_VISIBLE | HOST_COHERENT`.
+- [x] Comparar logits e K/V byte a byte e conferir os IDs entre as duas colocações de pesos, incluindo matrizes compactadas repartidas com preenchimento na última palavra. No Compose com validação Vulkan e de sincronização, a falha injetada na alocação local e o timeout da segunda transferência encerraram a geração com status 1 e sem emitir IDs.
+- [x] Medir a preparação, a primeira resposta e o decode com os mesmos GGUFs sintéticos BF16. [Medições da Sprint 60](../benchmarks/results/qwen3-vulkan-device-local-2026-12-12.md)
+- [ ] Validar a colocação em VRAM dedicada na GTX 1650 e comparar a geração com checkpoints Qwen3 treinados.
+
+```bash
+make -s -j6 BUILD_DIR=build/sprint60 'NASM=nasm -w+error' \
+  test demo test-qwen3 test-vulkan test-vulkan-compute test-vulkan-stories test-vulkan-qwen3
+docker compose exec -T dev make -s -j4 BUILD_DIR=build/sprint60/dev 'NASM=nasm -w+error' test demo
+docker compose --profile vulkan run --rm --no-deps -T \
+  -e VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+  -e VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+  vulkan sh -ec '
+    base=build/sprint60
+    model=build/sprint50/fixtures/qwen3-bf16-2048.gguf
+    "$base/qwen3_session_vulkan_test" "$model" x >"$base/host-visible.bin"
+    "$base/qwen3_session_vulkan_test" "$model" w >"$base/device-local.bin"
+    cmp "$base/host-visible.bin" "$base/device-local.bin"
+    "$base/ramvex" qwen3-generate "$model" 12 5 7 11 13 --backend cpu >"$base/compose-cpu.out"
+    "$base/ramvex-vulkan" qwen3-generate "$model" 12 5 7 11 13 \
+      --backend vulkan-only --gpu-index 0 --weights-device-local >"$base/compose-local.out"
+    cmp "$base/compose-cpu.out" "$base/compose-local.out"
+    for mock in vulkan_wait_timeout_2.so vulkan_weight_cache_oom.so; do
+      rc=0
+      LD_PRELOAD="/workspace/$base/$mock" \
+        "$base/ramvex-vulkan" qwen3-generate "$model" 12 5 7 11 13 \
+        --backend vulkan-only --gpu-index 0 --weights-device-local >"$base/compose-falha.out" || rc=$?
+      test "$rc" -eq 1
+      test ! -s "$base/compose-falha.out"
+    done'
+```
+
+## Sprint 61 · Envio de pesos Vulkan em lotes
+
+- [x] Reunir cópias de várias faixas `DEVICE_LOCAL` em um lote. Usar offsets alinhados, continuar uma faixa no lote seguinte quando necessário e esperar a fence antes de reutilizar a área. A área temporária agrupa faixas pequenas em até 4 MiB e acompanha faixas maiores até 16 MiB, respeitando o tamanho total dos pesos com preenchimento.
+- [x] Contar as submissões na Radeon integrada com o limite real e com 1 MiB anunciado por uma biblioteca de teste. Com 1 MiB, as esperas caíram de 31 para 7 para os mesmos 26.136.672 bytes. Foram gravadas 37 cópias porque seis faixas atravessaram os limites dos lotes. O caso com o limite real manteve duas cópias e duas esperas.
+- [x] Comparar logits e cache K/V byte a byte e verificar IDs com a referência de CPU. A suíte inclui pesos compactados com preenchimento e sessões simultâneas. No Compose com validação Vulkan e de sincronização, timeouts no primeiro e no segundo lote e uma falha de alocação abortaram a inicialização com status 1 e sem IDs. A biblioteca que exige várias cópias antes da primeira espera rejeitou o binário da Sprint 60.
+- [x] Medir a preparação, a primeira resposta e o decode da carga agrupada e da Sprint 60 com o mesmo GGUF sintético. [Medições da Sprint 61](../benchmarks/results/qwen3-vulkan-weight-upload-2026-12-12.md)
+- [ ] Medir a carga de pesos de um checkpoint treinado em VRAM dedicada. O teste de 1 MiB limita as faixas artificialmente e mantém a execução na Radeon integrada.
+
+```bash
+make -s -j6 BUILD_DIR=build/sprint61 'NASM=nasm -w+error' \
+  test demo test-qwen3 test-vulkan test-vulkan-compute test-vulkan-stories test-vulkan-qwen3
+docker compose exec -T dev make -s -j4 BUILD_DIR=build/sprint61/dev 'NASM=nasm -w+error' test demo
+nasm -w+error -f elf64 -I include/ -DSTORAGE_RANGE=1048576 \
+  -o build/sprint61/weight-limit-1m.o tests/fixtures/vulkan_weight_limits.asm
+ld -shared -z noexecstack -o build/sprint61/weight-limit-1m.so build/sprint61/weight-limit-1m.o
+docker compose --profile vulkan run --rm --no-deps -T \
+  -e VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+  -e VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+  vulkan sh -ec '
+    base=build/sprint61
+    model=build/sprint50/fixtures/qwen3-bf16-2048.gguf
+    cap="/workspace/$base/weight-limit-1m.so"
+    "$base/qwen3_session_vulkan_test" "$model" x >"$base/compose-native.bin"
+    LD_PRELOAD="$cap" "$base/qwen3_session_vulkan_test" "$model" w >"$base/compose-batched.bin"
+    cmp "$base/compose-native.bin" "$base/compose-batched.bin"
+    "$base/ramvex" qwen3-generate "$model" 12 5 7 11 13 --backend cpu >"$base/compose-cpu.out"
+    LD_PRELOAD="$cap" "$base/ramvex-vulkan" qwen3-generate "$model" 12 5 7 11 13 \
+      --backend vulkan-only --gpu-index 0 --weights-device-local >"$base/compose-batched.out"
+    cmp "$base/compose-cpu.out" "$base/compose-batched.out"
+    for spec in vulkan_upload_batch_timeout.so:2 vulkan_wait_timeout_2.so:2 vulkan_weight_cache_oom.so:-2
+    do
+      mock="${spec%:*}"
+      expected="${spec##*:}"
+      status=0
+      LD_PRELOAD="$cap:/workspace/$base/$mock" \
+        "$base/ramvex-vulkan" qwen3-generate "$model" 12 5 7 11 13 \
+        --backend vulkan-only --gpu-index 0 --weights-device-local \
+        >"$base/$mock.out" 2>"$base/$mock.err" || status=$?
+      test "$status" -eq 1
+      test ! -s "$base/$mock.out"
+      tail -n 1 "$base/$mock.err" | grep -Fx "Qwen3: falha ao inicializar o modo Vulkan integral. Erro $expected"
+    done'
+```
+
+## Sprint 62 · Argmax em paralelo no Qwen3 Vulkan
+
+- [x] Dividir a busca do maior logit entre 32 grupos a partir de 8.192 IDs quando a área de ativações liberada comporta os 32 pares. Usar um segundo despacho para combinar os candidatos e manter uma submissão por token. O menor ID entre máximos iguais é publicado.
+- [x] Comparar logits, cache K/V e IDs com a referência escalar em um GGUF com 8.193 IDs. O erro absoluto máximo dos valores conferidos foi de `4,63e-7`. A suíte exercitou o último ID, o empate de dois grupos e a presença de NaN fora dos candidatos vencedores.
+- [x] Conferir no Compose com validação Vulkan e de sincronização. Para 151.936 IDs, os logits e o cache K/V coincidiram byte a byte com a Sprint 61. A geração com pesos locais coincidiu com os IDs de CPU. Um timeout durante o prefill encerrou a CLI com status 1 e sem IDs.
+- [x] Executar duas sessões Vulkan simultâneas de 151.936 IDs e conferir as duas sequências com a CPU. No GGUF aleatório Q4_0 publicado, com 128 IDs, os logits e o K/V seguiram idênticos byte a byte à Sprint 61.
+- [x] Medir o argmax por timestamps Vulkan e a geração completa em duas séries por vocabulário. Na Radeon, o argmax de 151.936 IDs passou de 1.887,46 para 108,50 µs por token e o decode dos 11 IDs seguintes passou de 42,47 para 20,08 ms em mediana. [Medições da Sprint 62](../benchmarks/results/qwen3-vulkan-argmax-2026-12-12.md)
+- [ ] Repetir a comparação com um Qwen3 treinado e na GTX 1650 quando o Vulkan enumerar a GPU física.
+
+```bash
+make -s -j6 BUILD_DIR=build/sprint62 'NASM=nasm -w+error' \
+  test demo test-qwen3 test-vulkan test-vulkan-compute test-vulkan-stories test-vulkan-qwen3
+docker compose exec -T dev make -s -j4 BUILD_DIR=build/sprint62/dev 'NASM=nasm -w+error' test demo
+python3 -B - <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, 'tests')
+from check_qwen3 import Fixture
+
+base = Path('build/sprint62')
+for vocab in (8193, 151936):
+    Fixture(base / f'vocab-{vocab}.gguf', mixed=False, hidden=33, vocab=vocab, context=40)
+PY
+docker compose --profile vulkan run --rm --no-deps -T \
+  -e VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+  -e VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+  vulkan sh -ec '
+    base=build/sprint62
+    before=build/sprint61
+    model="$base/vocab-151936.gguf"
+    "$before/qwen3_session_vulkan_test" "$model" x >"$base/before.bin"
+    "$base/qwen3_session_vulkan_test" "$model" x >"$base/after.bin"
+    cmp "$base/before.bin" "$base/after.bin"
+    "$base/ramvex" qwen3-generate "$model" 12 5 7 11 13 --backend cpu >"$base/cpu.ids"
+    "$base/ramvex-vulkan" qwen3-generate "$model" 12 5 7 11 13 \
+      --backend vulkan-only --gpu-index 0 --weights-device-local >"$base/vulkan.ids"
+    cmp "$base/cpu.ids" "$base/vulkan.ids"
+    status=0
+    LD_PRELOAD="/workspace/$base/vulkan_wait_timeout_1.so" \
+      "$base/ramvex-vulkan" qwen3-generate "$model" 12 5 7 11 13 \
+      --backend vulkan-only --gpu-index 0 >"$base/timeout.ids" || status=$?
+    test "$status" -eq 1
+    test ! -s "$base/timeout.ids"'
+```
+
+## Sprint 63 · Grade causal no Qwen3 Vulkan
+
+- [x] Dimensionar o despacho de pontuações pela posição atual quando toda a área de pontuações cabe e o K/V de cada camada usa uma única faixa. Reaproveitar a gravação, reservar 12 bytes após a faixa do descritor de armazenamento e publicar a grade antes da submissão. O host espera a fence antes de sobrescrever os argumentos.
+- [x] Exercitar 65 posições com o limite de 31 grupos em X anunciado por uma biblioteca de teste. O GDB registrou as grades `1 × 4 × 1`, `31 × 4 × 2` e `31 × 4 × 3` nas posições de índice 0, 31 e 62. A cauda arredondada em Z mantém a máscara causal. O teste exige que a gravação use `vkCmdDispatchIndirect`.
+- [x] Comparar no Compose os 1.365 logits e 18.720 componentes K/V byte a byte com a Sprint 62 e conferir os IDs da CPU com a geração de pesos locais. A validação Vulkan e de sincronização foi executada na Radeon. O timeout injetado no prefill encerrou a CLI com status 1 e sem IDs.
+- [x] Executar duas sessões Vulkan simultâneas com 1.024 IDs no prompt. As duas sequências de 12 IDs coincidiram com a CPU.
+- [x] Medir prompts longos e curtos. A implementação usa o despacho indireto com capacidade de pelo menos 1.024 posições ou quando a grade inteira excede o limite de X. Essa escolha preserva a grade direta nos casos menores do benchmark. [Medições da Sprint 63](../benchmarks/results/qwen3-vulkan-causal-grid-2026-12-12.md)
+- [ ] Repetir a medição na GTX 1650 e com um checkpoint treinado. Avaliar a grade causal quando o cache de uma camada está repartido entre várias faixas.
+
+```bash
+make -s -j6 BUILD_DIR=build/sprint63 'NASM=nasm -w+error' \
+  test demo test-qwen3 test-vulkan test-vulkan-compute test-vulkan-stories test-vulkan-qwen3
+docker compose exec -T dev make -s -j4 BUILD_DIR=build/sprint63/dev 'NASM=nasm -w+error' test demo
+python3 -B - <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, 'tests')
+from check_qwen3 import Fixture
+
+base = Path('build/sprint63')
+Fixture(base / 'causal-grid.gguf', mixed=False, hidden=33, context=640)
+Fixture(base / 'causal-grid-long.gguf', mixed=False, hidden=33, context=4096)
+Fixture(base / 'causal-grid-deep.gguf', mixed=False, width=96, hidden=129, depth=9, context=160)
+PY
+docker compose --profile vulkan run --rm --no-deps -T \
+  -e VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+  -e VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+  vulkan sh -ec '
+    base=build/sprint63
+    model="$base/causal-grid-deep.gguf"
+    grid="/workspace/$base/vulkan_weight_grid.so"
+    build/sprint62/qwen3_session_vulkan_test "$model" z >"$base/compose-before.bin"
+    "$base/qwen3_session_vulkan_test" "$model" z >"$base/compose-native.bin"
+    LD_PRELOAD="$grid" "$base/qwen3_session_vulkan_test" "$model" z >"$base/compose-split.bin"
+    cmp "$base/compose-before.bin" "$base/compose-native.bin"
+    cmp "$base/compose-native.bin" "$base/compose-split.bin"
+    ids=
+    for group in 1 2 3 4 5 6 7 8 9 10 11 12 13
+    do
+      ids="$ids 5 7 11 13 17"
+    done
+    "$base/ramvex" qwen3-generate "$model" 12 $ids --backend cpu >"$base/compose-cpu.ids"
+    LD_PRELOAD="$grid" "$base/ramvex-vulkan" qwen3-generate "$model" 12 $ids \
+      --backend vulkan-only --gpu-index 0 --weights-device-local >"$base/compose-gpu.ids"
+    cmp "$base/compose-cpu.ids" "$base/compose-gpu.ids"
+    status=0
+    LD_PRELOAD="$grid:/workspace/$base/vulkan_wait_timeout_5.so" \
+      "$base/ramvex-vulkan" qwen3-generate "$model" 12 $ids \
+      --backend vulkan-only --gpu-index 0 >"$base/timeout.ids" || status=$?
+    test "$status" -eq 1
+    test ! -s "$base/timeout.ids"'
+```
+
+## Sprint 64 · Duas linhas por grupo Vulkan em FP32
+
+- [x] Despachar duas linhas por grupo para projeções FP32 de pelo menos 64 linhas e até 32 colunas que escrevem no buffer de trabalho. Cada metade do grupo calcula as mesmas contribuições do caminho de uma linha e preserva a ordem de redução, sem alocação adicional. A medição da versão preliminar em 64 colunas motivou o limite final de 32.
+- [x] Conferir com GDB uma faixa ímpar de 561 linhas e 29 colunas em 281 grupos. A metade sem linha válida participa das barreiras sem acessar pesos nem escrever resultados. A suíte também verifica a rejeição de NaN no caso de vocabulário largo.
+- [x] Comparar no Compose os 40.965 logits e 320 componentes K/V byte a byte com a Sprint 63, incluindo a repartição dos pesos. Conferir os IDs da CPU com os pesos em memória local. O timeout no segundo token gerado devolveu status 1 e preservou o primeiro ID já emitido.
+- [x] Conferir byte a byte os logits e o K/V das duas formas medidas e de um controle com 97 colunas. Duas sessões simultâneas de 151.936 IDs produziram a mesma sequência.
+- [x] Medir a projeção por timestamps Vulkan e a geração completa com 151.936 linhas de 12 colunas e 16.385 linhas de 29 colunas. [Medições da Sprint 64](../benchmarks/results/qwen3-vulkan-fp32-pairs-2026-12-12.md)
+- [ ] Medir em uma GPU discreta e avaliar outras geometrias e formatos de peso antes de ampliar a seleção da variante.
+
+```bash
+make -s -j6 BUILD_DIR=build/sprint64 'NASM=nasm -w+error' \
+  test demo test-qwen3 test-vulkan test-vulkan-compute test-vulkan-stories test-vulkan-qwen3
+docker compose exec -T dev make -s -j4 BUILD_DIR=build/sprint64/dev 'NASM=nasm -w+error' test demo
+python3 -B - <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, 'tests')
+from check_qwen3 import Fixture
+
+base = Path('build/sprint64')
+Fixture(base / 'width29-vocab8193.gguf', mixed=False, width=29, hidden=33, vocab=8193)
+Fixture(base / 'width29-vocab16385.gguf', mixed=False, width=29, hidden=33, vocab=16385, context=40)
+PY
+docker compose --profile vulkan run --rm --no-deps -T \
+  -e VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+  -e VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+  vulkan sh -ec '
+    base=build/sprint64
+    before=build/sprint63
+    model="$base/width29-vocab8193.gguf"
+    cap="/workspace/$base/vulkan_weight_packed.so"
+    "$before/qwen3_session_vulkan_test" "$model" x >"$base/split-before.bin"
+    "$base/qwen3_session_vulkan_test" "$model" x >"$base/split-native.bin"
+    LD_PRELOAD="$cap" "$base/qwen3_session_vulkan_test" "$model" x >"$base/split-after.bin"
+    cmp "$base/split-before.bin" "$base/split-after.bin"
+    cmp "$base/split-native.bin" "$base/split-after.bin"
+    "$base/ramvex" qwen3-generate "$model" 12 5 7 11 13 --backend cpu >"$base/compose-cpu.ids"
+    LD_PRELOAD="$cap" "$base/ramvex-vulkan" qwen3-generate "$model" 12 5 7 11 13 \
+      --backend vulkan-only --gpu-index 0 --weights-device-local >"$base/compose-gpu.ids"
+    cmp "$base/compose-cpu.ids" "$base/compose-gpu.ids"
+    status=0
+    LD_PRELOAD="$cap:/workspace/$base/vulkan_wait_timeout_5.so" \
+      "$base/ramvex-vulkan" qwen3-generate "$model" 12 5 7 11 13 --backend vulkan-only --gpu-index 0 \
+      >"$base/compose-timeout.ids" || status=$?
+    test "$status" -eq 1
+    head -n 1 "$base/compose-cpu.ids" | cmp - "$base/compose-timeout.ids"'
+```
+
+## Sprint 65 · Reuso dos coeficientes de RoPE no Vulkan
+
+- [x] Calcular os pares FP32 de seno e cosseno no despacho de embedding que contém o ID atual. Reusar o início do vetor de logits como tabela alinhada até a última rotação. A seleção final exige quatro camadas, ao menos 128 dimensões por cabeça e espaço para todos os pares. O caminho com tabela mantém o número de despachos da sessão.
+- [x] Validar os limites com 130 dimensões por cabeça. No caso de 129 IDs, o embedding registrou um grupo sem tabela. Com espaço exato e com um termo de preenchimento para alinhamento, o GDB registrou 65 pares em três grupos, com offsets pares de 1.962 e 1.966 palavras.
+- [x] Comparar os logits e o cache K/V byte a byte com a Sprint 64, incluindo 65 posições com embeddings repartidos e K/V paginado. Comparar os IDs com a CPU no Compose e conferir o erro de timeout durante o segundo token. A suíte compara os casos de limite com a referência escalar.
+- [x] Medir o embedding, as normalizações com RoPE e a geração completa. A seleção de 128 dimensões exclui o caso preliminar de 66 dimensões, que ficou mais lento no trecho instrumentado da GPU. [Medições da Sprint 65](../benchmarks/results/qwen3-vulkan-rope-2026-12-12.md)
+- [ ] Validar os tempos com checkpoints treinados e em uma GPU discreta.
+
+```bash
+make -s -j6 BUILD_DIR=build/sprint65 'NASM=nasm -w+error' \
+  test demo test-qwen3 test-vulkan test-vulkan-compute test-vulkan-stories test-vulkan-qwen3
+docker compose exec -T dev make -s -j4 BUILD_DIR=build/sprint65/dev 'NASM=nasm -w+error' test demo
+python3 -B - <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, 'tests')
+from check_qwen3 import Fixture
+
+base = Path('build/sprint65')
+for width, vocab in ((24, 129), (24, 130), (25, 131)):
+    Fixture(base / f'rope-exact-{vocab}.gguf', mixed=False, width=width, hidden=33,
+            depth=4, vocab=vocab, head_dim=130)
+Fixture(base / 'rope-split.gguf', mixed=False, width=96, hidden=33, depth=4,
+        context=160, vocab=130, head_dim=130)
+Fixture(base / 'rope-deep-mixed.gguf', mixed=True, width=256, hidden=256, depth=8,
+        vocab=257, context=160, heads=16, kv_heads=4)
+PY
+docker compose --profile vulkan run --rm --no-deps -T \
+  -e VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+  -e VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+  vulkan sh -ec '
+    base=build/sprint65
+    before=build/sprint64
+    for model in "$base/rope-exact-129.gguf" "$base/rope-exact-130.gguf" "$base/rope-exact-131.gguf" "$base/rope-deep-mixed.gguf"
+    do
+      name="${model##*/}"
+      "$before/qwen3_session_vulkan_test" "$model" x >"$base/$name-compose-before.bin"
+      "$base/qwen3_session_vulkan_test" "$model" x >"$base/$name-compose-after.bin"
+      cmp "$base/$name-compose-before.bin" "$base/$name-compose-after.bin"
+    done
+    model="$base/rope-split.gguf"
+    cap="/workspace/$base/vulkan_weight_tile.so"
+    "$before/qwen3_session_vulkan_test" "$model" z >"$base/compose-kv-before.bin"
+    LD_PRELOAD="$cap" "$base/qwen3_session_vulkan_test" "$model" z >"$base/compose-kv-paged.bin"
+    cmp "$base/compose-kv-before.bin" "$base/compose-kv-paged.bin"
+    "$base/ramvex" qwen3-generate "$model" 12 129 97 37 11 17 --backend cpu >"$base/compose-cpu.ids"
+    LD_PRELOAD="$cap" "$base/ramvex-vulkan" qwen3-generate "$model" 12 129 97 37 11 17 \
+      --backend vulkan-only --gpu-index 0 --weights-device-local >"$base/compose-gpu.ids"
+    cmp "$base/compose-cpu.ids" "$base/compose-gpu.ids"
+    status=0
+    LD_PRELOAD="$cap:/workspace/$base/vulkan_wait_timeout_6.so" \
+      "$base/ramvex-vulkan" qwen3-generate "$model" 12 129 97 37 11 17 \
+      --backend vulkan-only --gpu-index 0 >"$base/compose-timeout.ids" || status=$?
+    test "$status" -eq 1
+    head -n 1 "$base/compose-cpu.ids" | cmp - "$base/compose-timeout.ids"'
+```

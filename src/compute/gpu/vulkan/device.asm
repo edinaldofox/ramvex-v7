@@ -8,7 +8,7 @@ extern vkCreateInstance, vkEnumeratePhysicalDevices, vkGetPhysicalDeviceProperti
 extern vkGetPhysicalDeviceQueueFamilyProperties, vkCreateDevice, vkGetDeviceQueue
 extern vkGetPhysicalDeviceMemoryProperties, vkCreateBuffer, vkGetBufferMemoryRequirements
 extern vkAllocateMemory, vkBindBufferMemory, vkMapMemory
-global vkt_open_device:function, vkt_create_buffer:function
+global vkt_open_device:function, vkt_create_buffer:function, vkt_create_local_buffer:function
 global vkt_create_instance:function, vkt_list_devices:function
 global vkt_select_host_memory:function
 
@@ -32,7 +32,8 @@ struc BufferCreation
  .result: resq 1
  .preferred: resd 1
  .fallback: resd 1
- .pad: resq 1
+ .required: resd 1
+ .pad: resd 1
 endstruc
 
 DEVICE_RESULT equ VkDeviceQueueCreateInfo_size + VkDeviceCreateInfo_size
@@ -230,6 +231,14 @@ vkt_list_devices:
 ; eax = VkResult. O buffer tem alocação própria e mapa persistente integral.
 ; Os recursos adquiridos ficam no descritor para limpeza pelo chamador.
 vkt_create_buffer:
+    mov r9d, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+    jmp create_buffer
+
+; Mesma ABI, com memória local do dispositivo e sem mapa no host.
+vkt_create_local_buffer:
+    xor r8d, r8d
+    mov r9d, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+create_buffer:
     push rbx
     push r12
     push r13
@@ -238,6 +247,7 @@ vkt_create_buffer:
     mov r12, rsi
     mov r13d, ecx
     mov [rsp + BufferCreation.preferred], r8d
+    mov [rsp + BufferCreation.required], r9d
     vkt_init_info rsp + BufferCreation.buffer_info, VkBufferCreateInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
     lea rsi, [rsp + BufferCreation.buffer_info]
     mov [rsi + VkBufferCreateInfo.size], rdx
@@ -262,7 +272,8 @@ vkt_create_buffer:
     lea rdi, [rsp + BufferCreation.memory_properties]
     mov esi, [rsp + BufferCreation.requirements + VkMemoryRequirements.memoryTypeBits]
     mov edx, [rsp + BufferCreation.preferred]
-    call vkt_select_host_memory
+    mov ecx, [rsp + BufferCreation.required]
+    call select_memory
     test eax, eax
     js .missing
     mov r13d, eax
@@ -290,6 +301,8 @@ vkt_create_buffer:
     call vkBindBufferMemory wrt ..plt
     test eax, eax
     jnz .return
+    cmp dword [rsp + BufferCreation.required], VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+    jne .return
 
     mov rdi, [rbx + VulkanTransfer.device]
     mov rsi, [r12 + VulkanTransferBuffer.memory]
@@ -326,7 +339,11 @@ vkt_create_buffer:
 ; edx = flags preferidas. eax = tipo selecionado, edx = primeiro compatível.
 ; Retorna -1 em ambos se nenhum tipo visível ao host atender ao buffer.
 vkt_select_host_memory:
+    mov ecx, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+; ECX contém as propriedades obrigatórias. O restante da ABI é o mesmo.
+select_memory:
     mov r8d, edx
+    mov r10d, ecx
     mov edx, -1
     mov r9d, [rdi + VkPhysicalDeviceMemoryProperties.memoryTypeCount]
     cmp r9d, VK_MAX_MEMORY_TYPES
@@ -338,8 +355,13 @@ vkt_select_host_memory:
     bt esi, ecx
     jnc .next
     mov eax, [rdi + rcx * VkMemoryType_size + VkPhysicalDeviceMemoryProperties.memoryTypes + VkMemoryType.propertyFlags]
-    test eax, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-    jz .next
+    ; Buffers comuns com um dispositivo Vulkan 1.0 usam as propriedades básicas.
+    test eax, ~(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+    jnz .next
+    mov r11d, eax
+    and r11d, r10d
+    cmp r11d, r10d
+    jne .next
     cmp edx, -1
     cmove edx, ecx
     and eax, r8d

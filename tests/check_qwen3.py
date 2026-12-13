@@ -97,7 +97,7 @@ def encode_row(rng, cols, dtype, norm):
 
 class Fixture:
     def __init__(self, path, mixed, output_dtype=None, *, width=None, hidden=None, tied=False, vocab=21,
-                 depth=2, context=20,
+                 depth=2, context=20, heads=4, kv_heads=2, head_dim=None,
                  last_ffn_dtypes=None, last_attn_out_dtype=None):
         self.path = path
         self.width, self.head_dim, self.hidden = (256, 128, 256) if mixed else (12, 8, 128)
@@ -105,7 +105,9 @@ class Fixture:
             self.width = width
         if hidden is not None:
             self.hidden = hidden
-        self.heads, self.kv_heads, self.depth, self.context, self.vocab = (4, 2, depth, context, vocab)
+        if head_dim is not None:
+            self.head_dim = head_dim
+        self.heads, self.kv_heads, self.depth, self.context, self.vocab = (heads, kv_heads, depth, context, vocab)
         self.epsilon, self.theta = struct.unpack("<ff", pack("ff", EPSILON, THETA))
         self.rng = random.Random(983 + mixed)
         self.weights, self.offsets = {}, {}
@@ -511,7 +513,7 @@ CPU_FALLBACK = "Qwen3: projeção na CPU após falha ou indisponibilidade do Vul
 GPU_ONLY_NOTICE = "Qwen3: prefill e decode calculados integralmente via Vulkan.\n".encode()
 
 
-def check_vulkan(cli, session, gpu_cli, gpu_session, *timeouts, device_lost, weight_mocks, directory):
+def check_vulkan(cli, session, gpu_cli, gpu_session, *timeouts, device_lost, weight_mocks, upload_timeout, directory):
     def command(binary, args, options=(), env=None, status=0):
         completed = subprocess.run([binary, *map(str, args), *options], capture_output=True, env=env)
         assert completed.returncode == status, (args, options, completed.returncode, completed.stderr)
@@ -550,6 +552,48 @@ def check_vulkan(cli, session, gpu_cli, gpu_session, *timeouts, device_lost, wei
         print(f"Atenção em blocos {fixture.path.stem}: erros máximos {logit_error:.3g} nos logits "
               f"e {cache_error:.3g} no cache K/V")
         return args
+
+    wide = Fixture(directory / "argmax-wide.gguf", mixed=False, output_dtype=F32, hidden=33, vocab=8193)
+    wide_options = ("--backend", "vulkan-only", "--gpu-index", "0")
+    wide_args = ("qwen3-generate", wide.path, 1, *PREFIX)
+    reference = Reference(wide)
+    expected_logits = [reference.step(token) for token in PREFIX]
+    gpu_payload = run(gpu_session, wide.path, "x")
+    expected_values = [logit for row in expected_logits for logit in row] + reference.cache()
+    error = compare(struct.unpack(f"<{len(expected_values)}f", gpu_payload), expected_values, 2e-4)
+    assert command(gpu_cli, wide_args, wide_options) == (run(cli, *wide_args), GPU_ONLY_NOTICE)
+
+    # O grupo do último ID visita a cauda depois de ler vários blocos.
+    last_logits = expected_logits[-1]
+    best = max(range(wide.vocab), key=last_logits.__getitem__)
+    assert last_logits[best] > 0
+    row = pack(f"{wide.width}f", *wide.weights["output.weight"][best])
+    output = wide.offsets["output.weight"]
+    early, tail = 33, wide.vocab - 1
+    wide.data[output:output + len(row) * wide.vocab] = bytes(len(row) * wide.vocab)
+    wide.data[output + tail * len(row):output + (tail + 1) * len(row)] = row
+    wide.path.write_bytes(wide.header + wide.data)
+    assert command(gpu_cli, wide_args, wide_options) == (f"{tail}\n".encode(), GPU_ONLY_NOTICE)
+    wide.data[output + early * len(row):output + (early + 1) * len(row)] = row
+    wide.path.write_bytes(wide.header + wide.data)
+    assert command(gpu_cli, wide_args, wide_options) == (f"{early}\n".encode(), GPU_ONLY_NOTICE)
+    assert run(cli, *wide_args) == f"{early}\n".encode()
+    struct.pack_into("<I", wide.data, output + (tail - 1) * len(row), 0x7fc00000)
+    wide.path.write_bytes(wide.header + wide.data)
+    failed, message = command(gpu_cli, wide_args, wide_options, status=1)
+    assert not failed and b"Erro -34" in message and CPU_FALLBACK not in message
+    print(f"Argmax Vulkan com 8193 IDs: erro máximo {error:.3g}, cauda, empate entre grupos e NaN conferidos")
+
+    for width, vocab in ((24, 129), (24, 130), (25, 131)):
+        rotary = Fixture(directory / f"rope-{vocab}.gguf", mixed=False, width=width,
+                         hidden=33, depth=4, vocab=vocab, head_dim=130)
+        reference = Reference(rotary)
+        expected = [logit for token in PREFIX for logit in reference.step(token)] + reference.cache()
+        actual = run(gpu_session, rotary.path, "x")
+        error = compare(struct.unpack(f"<{len(expected)}f", actual), expected, 2e-4)
+        args = ("qwen3-generate", rotary.path, 5, *PREFIX)
+        assert command(gpu_cli, args, wide_options) == (run(cli, *args), GPU_ONLY_NOTICE)
+        print(f"RoPE Vulkan com 130 dimensões e {vocab} IDs: logits, K/V e IDs, erro máximo {error:.3g}")
 
     fixtures = (
         ("F32", False, None, None, False, (F32,) * 3, F32),
@@ -591,8 +635,19 @@ def check_vulkan(cli, session, gpu_cli, gpu_session, *timeouts, device_lost, wei
         assert len(full_gpu) == len(payload_cpu)
         full_error = compare(struct.unpack(all_values, full_gpu), struct.unpack(all_values, payload_cpu), 2e-4)
         assert command(gpu_cli, args, gpu_only) == (expected, GPU_ONLY_NOTICE)
+        local_weights = (*gpu_only, "--weights-device-local")
+        assert command(gpu_session, (fixture.path, "w"))[0] == full_gpu
+        assert command(gpu_cli, args, local_weights) == (expected, GPU_ONLY_NOTICE)
         print(f"{name} Vulkan integral: {count} logits e K/V, erro máximo {full_error:.3g}")
         if name == "F32":
+            for options in (("--weights-device-local",), (*local_weights, "--weights-device-local")):
+                failed, message = command(gpu_cli, args, options, status=2)
+                assert not failed and b"Uso:" in message
+            if upload_timeout:
+                env = dict(os.environ, LD_PRELOAD=str(Path(upload_timeout[0]).resolve()))
+                failed, message = command(gpu_cli, args, local_weights, env=env, status=1)
+                assert not failed and message.endswith(b"Erro 2\n") and b"inicializar" in message
+                print("Vulkan integral: pesos locais e timeout durante a primeira transferência conferidos")
             sparse = directory / "sparse.gguf"
             fixture.write_sparse(sparse)
             sparse_args = ("qwen3-generate", sparse, 5, *PREFIX)
@@ -601,7 +656,7 @@ def check_vulkan(cli, session, gpu_cli, gpu_session, *timeouts, device_lost, wei
             assert command(gpu_cli, sparse_args, gpu_only) == (expected, GPU_ONLY_NOTICE)
             concurrent_env = None
             if weight_mocks:
-                exact, split, packed, workspace, allocations, oom, cache, cache_oom, tile = (
+                exact, split, packed, workspace, allocations, oom, cache, cache_oom, tile, grid = (
                     str(Path(path).resolve()) for path in weight_mocks)
                 env = dict(os.environ, LD_PRELOAD=exact)
                 assert command(gpu_session, (fixture.path, "x"), env=env)[0] == full_gpu
@@ -613,14 +668,32 @@ def check_vulkan(cli, session, gpu_cli, gpu_session, *timeouts, device_lost, wei
                 tied_packed = Fixture(directory / "split-tied-packed.gguf", mixed=True, width=256, hidden=768, vocab=513,
                                       tied=True, last_ffn_dtypes=(Q6_K,) * 3)
                 compare_split(tied_packed, packed, (451, 452, 453, 511, 512))
+                env = dict(os.environ, LD_PRELOAD=packed)
+                assert command(gpu_session, (tied_packed.path, "w"), env=env)[0] == run(gpu_session, tied_packed.path, "x")
+                paired_f32 = Fixture(directory / "paired-f32.gguf", mixed=False, width=29, hidden=33, vocab=8193)
+                compare_split(paired_f32, packed, PREFIX)
+                print("Projeções FP32 Vulkan: 29 colunas e caudas ímpares por faixa conferidas")
+                if upload_timeout:
+                    batch_timeout = Path(upload_timeout[1]).resolve()
+                    env = dict(os.environ, LD_PRELOAD=f"{packed}:{batch_timeout}")
+                    packed_args = ("qwen3-generate", tied_packed.path, 5, *PREFIX)
+                    failed, message = command(gpu_cli, packed_args, local_weights, env=env, status=1)
+                    assert not failed and message.endswith(b"Erro 2\n") and b"inicializar" in message
+                    print("Vulkan integral: várias cópias antes da primeira fence e timeout do lote conferidos")
                 deep = Fixture(directory / "cache-groups.gguf", mixed=False, width=96, hidden=129, depth=9, context=160)
+                rotary_split = Fixture(directory / "rope-split.gguf", mixed=False, width=96, hidden=33,
+                                       depth=4, context=160, vocab=130, head_dim=130)
+                compare_split(rotary_split, tile, (129, 97, 37, 11, 17) * 13, test_mode="z")
                 compare_split(deep, cache, PREFIX)
+                compare_split(deep, grid, PREFIX * 13, test_mode="z")
+                print("Vulkan integral: grade indireta com 31 grupos em X e 65 posições conferida")
                 paged_args = compare_split(deep, cache, PREFIX * 13, test_mode="z")
                 long_args = ("qwen3-generate", deep.path, 27, *PREFIX)
                 cache_env = dict(os.environ, LD_PRELOAD=cache)
                 long_ids = run(cli, *long_args)
                 with ThreadPoolExecutor(max_workers=2) as workers:
-                    sessions = [workers.submit(command, gpu_cli, long_args, gpu_only, env=cache_env) for _ in range(2)]
+                    sessions = [workers.submit(command, gpu_cli, long_args, mode, env=cache_env)
+                                for mode in (gpu_only, local_weights)]
                     assert all(run_result.result() == (long_ids, GPU_ONLY_NOTICE) for run_result in sessions)
                 extended = ("qwen3-generate", deep.path, 128, *PREFIX)
                 assert command(gpu_cli, extended, gpu_only, env=cache_env) == (run(cli, *extended), GPU_ONLY_NOTICE)
@@ -761,8 +834,9 @@ def main():
     modes.add_argument("--published", nargs=2, type=Path, metavar=("GGUF", "JSON"))
     modes.add_argument("--vulkan", nargs=9,
                        metavar=("CLI_VULKAN", "SESSAO_VULKAN", *(f"TIMEOUT_{i}" for i in range(5, 11)), "DEVICE_LOST"))
-    parser.add_argument("--weight-mocks", nargs=9, metavar=(
-        "EXATO", "DIVIDIDO", "COMPACTADO", "TRABALHO", "ALOCACOES", "OOM", "CACHE", "CACHE_OOM", "BLOCOS"))
+    parser.add_argument("--weight-mocks", nargs=10, metavar=(
+        "EXATO", "DIVIDIDO", "COMPACTADO", "TRABALHO", "ALOCACOES", "OOM", "CACHE", "CACHE_OOM", "BLOCOS", "GRADE"))
+    parser.add_argument("--upload-timeout", nargs=2, metavar=("FAIXA", "LOTE"))
     args = parser.parse_args()
     if args.published:
         check_published(args.cli, args.session, *args.published)
@@ -771,7 +845,7 @@ def main():
             path = Path(directory)
             if args.vulkan:
                 check_vulkan(args.cli, args.session, *args.vulkan[:-1], device_lost=args.vulkan[-1],
-                             weight_mocks=args.weight_mocks, directory=path)
+                             weight_mocks=args.weight_mocks, upload_timeout=args.upload_timeout, directory=path)
             else:
                 check_fixture(args.cli, args.session, path, mixed=False)
                 check_fixture(args.cli, args.session, path, mixed=True)

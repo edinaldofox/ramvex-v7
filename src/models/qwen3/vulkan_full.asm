@@ -6,10 +6,10 @@ default rel
 %include "qwen3_gpu.inc"
 
 extern vkm_init_program_on_device, vkm_destroy_idle
-extern vkt_flush_buffer, vkt_wait_idle
+extern vkt_flush_buffer, vkt_flush_buffer_from, vkt_wait_idle
 extern vkt_submit_commands, vkt_record_host_read, vk_transfer_collect
 extern vkCmdBindPipeline, vkCmdBindDescriptorSets, vkCmdPushConstants
-extern vkCmdDispatch, vkCmdPipelineBarrier, vkEndCommandBuffer
+extern vkCmdDispatch, vkCmdDispatchIndirect, vkCmdPipelineBarrier, vkEndCommandBuffer
 extern vkAllocateCommandBuffers, vkBeginCommandBuffer
 extern qwen3_gpu_weights_load, qwen3_gpu_weights_destroy
 extern qwen3_gpu_cache_plan, qwen3_gpu_cache_load, qwen3_gpu_cache_location, qwen3_gpu_cache_destroy
@@ -22,7 +22,8 @@ struc Qwen3GpuRecord
  .layer: resd 1
  .descriptor: resq 1
  .cache_descriptor: resq 1
- .padding: resq 2
+ .rope_table: resd 1
+ .padding: resd 3
 endstruc
 
 struc Qwen3GpuTile
@@ -63,7 +64,8 @@ compute_barrier:
 section .text
 
 ; rdi = sessão zerada de posse exclusiva, rsi = modelo GGUF validado e
-; emprestado, rdx = capacidade de tokens, ecx = índice Vulkan.
+; emprestado, rdx = capacidade de tokens, ecx = índice Vulkan,
+; r8d = 1 para carregar os pesos em memória local por transferência.
 ; Carrega os pesos compactados em faixas Vulkan e grava o grafo.
 qwen3_gpu_init:
     test rdi, rdi
@@ -86,6 +88,7 @@ qwen3_gpu_init:
     mov r13, rdx
     mov r14d, ecx
     mov [rbx + Qwen3Gpu.capacity], r13d
+    mov [rbx + Qwen3Gpu.local_weights], r8d
 
     mov eax, QGPU_HEADER / 4
     reserve_vector act, width
@@ -156,6 +159,18 @@ qwen3_gpu_init:
     call qwen3_gpu_cache_plan
     test eax, eax
     jnz .cleanup
+    cmp dword [rbx + Qwen3Gpu.kv_pages], 1
+    jne .load_weights
+    mov eax, [rbx + Qwen3Gpu.capacity]
+    cmp eax, QGPU_SCORE_INDIRECT_MIN
+    jae .check_score_space
+    ; Uma grade já repartida em Z também pode eliminar grupos da cauda.
+    cmp eax, [rbx + VulkanMatvec.max_groups]
+    jbe .load_weights
+.check_score_space:
+    cmp eax, [rbx + Qwen3Gpu.score_positions]
+    sete byte [rbx + Qwen3Gpu.indirect_scores]
+.load_weights:
     mov rdi, rbx
     call qwen3_gpu_weights_load
     test eax, eax
@@ -210,8 +225,8 @@ qwen3_gpu_init:
     ret
 
 ; rdi = sessão, rsi = ID de entrada, rdx = endereço opcional do próximo ID.
-; O host publica apenas a posição e o ID. O cache confirma a posição após a
-; fence e a validação do status e do resultado produzidos pelo shader.
+; O host publica o ID, a posição e, quando usada, a grade indireta.
+; O cache confirma a posição após a fence e a validação do resultado da GPU.
 qwen3_gpu_step:
     test rdi, rdi
     jz .invalid
@@ -236,6 +251,32 @@ qwen3_gpu_step:
     mov rax, [rsi + VulkanTransferBuffer.mapped]
     mov [rax + QGPU_READBACK], r8d
     mov [rax + QGPU_READBACK + 4], ecx
+    cmp byte [rbx + Qwen3Gpu.indirect_scores], 0
+    je .flush_head
+    ; X é limitado como na gravação da capacidade total. Z cobre a cauda.
+    mov r9, [rbx + VulkanTransfer.download_capacity]
+    lea r10, [rax + r9]
+    lea r8d, [ecx + 1]
+    cmp r8d, [rbx + VulkanMatvec.max_groups]
+    cmova r8d, [rbx + VulkanMatvec.max_groups]
+    mov [r10], r8d
+    mov rax, [rbx + Qwen3Gpu.model]
+    mov eax, [rax + Qwen3Model.heads]
+    mov [r10 + 4], eax
+    mov eax, ecx
+    xor edx, edx
+    div r8d
+    inc eax
+    mov [r10 + 8], eax
+    mov rcx, r9
+    and rcx, [rbx + VulkanMatvec.atom_mask]
+    mov rdx, VK_WHOLE_SIZE
+    call vkt_flush_buffer_from
+    test eax, eax
+    jnz .return
+    mov rdi, rbx
+    lea rsi, [rbx + VulkanTransfer.download]
+.flush_head:
     mov rdx, [rbx + Qwen3Gpu.flush_head]
     call vkt_flush_buffer
     test eax, eax
@@ -424,6 +465,12 @@ create_prefill_command:
     from_model arg, epsilon
     mov dword [rsp + Qwen3GpuJob.pitch], 1
     from_model dtype, theta
+    mov eax, [rsp + Qwen3GpuRecord.rope_table]
+    mov [rsp + Qwen3GpuJob.cols], eax
+    test eax, eax
+    jz %%stride
+    job QGPU_NORM_CACHED
+%%stride:
     %if %5
         from_model cache_stride, kv_width
     %else
@@ -465,6 +512,7 @@ record_graph:
     mov qword [rsp + Qwen3GpuRecord.descriptor], 0
     mov qword [rsp + Qwen3GpuRecord.cache_descriptor], 0
     mov dword [rsp + Qwen3GpuRecord.layer], 0
+    mov dword [rsp + Qwen3GpuRecord.rope_table], 0
     mov rdi, rsp
     mov ecx, Qwen3GpuJob_size / 8
     xor eax, eax
@@ -479,6 +527,27 @@ record_graph:
     call bind_descriptor
     job QGPU_EMBED
     from_gpu dst, act
+    cmp qword [r12 + Qwen3Model.depth], QGPU_ROPE_TABLE_MIN_LAYERS
+    jb .embed
+    mov rax, [r12 + Qwen3Model.head_dim]
+    cmp eax, QGPU_ROPE_TABLE_MIN_DIM
+    jb .embed
+    mov ecx, [rbx + Qwen3Gpu.logits]
+    mov edx, ecx
+    and edx, 1
+    add rdx, rax
+    cmp rdx, [r12 + Qwen3Model.vocab]
+    ja .embed
+    ; O vetor de logits só será escrito depois da última rotação.
+    ; Alinha o começo da tabela para ler e gravar pares FP32 de 8 bytes.
+    shr eax, 1
+    mov [rsp + Qwen3GpuJob.cache_positions], eax
+    inc ecx
+    and ecx, -2
+    mov [rsp + Qwen3GpuJob.attention_state], ecx
+    mov [rsp + Qwen3GpuRecord.rope_table], ecx
+    from_model arg, theta
+.embed:
     matrix_dispatch r12 + Qwen3Model.embedding
 
     mov r13, [r12 + Qwen3Model.layers]
@@ -544,8 +613,19 @@ record_graph:
     jne .paged_attention
     mov dword [rsp + Qwen3GpuJob.row_base], 0
     from_gpu cache_positions, capacity
+    cmp byte [rbx + Qwen3Gpu.indirect_scores], 0
+    je .direct_scores
+    mov rdi, rbx
+    mov esi, [rbx + Qwen3Gpu.capacity]
+    mov edx, [r12 + Qwen3Model.heads]
+    mov rcx, rsp
+    call record_job_indirect
+    test eax, eax
+    jnz .return
+    jmp .scores_ready
+.direct_scores:
     dispatch dword [rbx + Qwen3Gpu.capacity], dword [r12 + Qwen3Model.heads]
-
+.scores_ready:
     job QGPU_ATTEND
     from_gpu dst, attended
     from_gpu src, scores
@@ -589,8 +669,23 @@ record_graph:
     norm norm, act, r12 + Qwen3Model.out_norm, width
     project logits, norm, r12 + Qwen3Model.output
     job QGPU_ARGMAX
+    mov dword [rsp + Qwen3GpuJob.dst], 0
     from_gpu src, logits
     from_model rows, vocab
+    cmp eax, QGPU_ARGMAX_PARALLEL_MIN
+    jb .argmax_final
+    mov eax, [rbx + Qwen3Gpu.logits]
+    sub eax, [rbx + Qwen3Gpu.act]
+    cmp eax, 2 * QGPU_ARGMAX_GROUPS
+    jb .argmax_final
+    cmp dword [rbx + VulkanMatvec.max_groups], QGPU_ARGMAX_GROUPS
+    jb .argmax_final
+    ; As ativações já foram consumidas pela projeção dos logits.
+    from_gpu dst, act
+    dispatch QGPU_ARGMAX_GROUPS
+    job QGPU_ARGMAX_MERGE
+    from_gpu src, act
+.argmax_final:
     dispatch 1
 
 .finish:
@@ -780,6 +875,17 @@ record_matrix:
     mov [r13 + Qwen3GpuJob.pitch], eax
     mov eax, [r12 + GgufWeight.dtype]
     mov [r13 + Qwen3GpuJob.dtype], eax
+    cmp eax, GGUF_TENSOR_F32
+    jne .slice
+    cmp dword [r13 + Qwen3GpuJob.op], QGPU_MATVEC
+    jne .slice
+    cmp dword [r13 + Qwen3GpuJob.cache_stride], 0
+    jne .slice
+    cmp dword [r13 + Qwen3GpuJob.cols], QGPU_PAIR_MAX_COLS
+    ja .slice
+    cmp qword [r12 + GgufWeight.rows], QGPU_PAIR_MIN_ROWS
+    jb .slice
+    mov dword [r13 + Qwen3GpuJob.op], QGPU_MATVEC_PAIR
 .slice:
     mov rdi, rbx
     mov rsi, r14
@@ -805,10 +911,18 @@ record_matrix:
     mov [r13 + Qwen3GpuJob.row_base], r15d
     mov esi, r8d
     cmp dword [r13 + Qwen3GpuJob.op], QGPU_EMBED
-    jne .dispatch
+    jne .matrix_groups
     mov esi, [r13 + Qwen3GpuJob.cols]
+    cmp esi, [r13 + Qwen3GpuJob.cache_positions]
+    cmovb esi, [r13 + Qwen3GpuJob.cache_positions]
     add esi, QGPU_LANES - 1
     shr esi, 5
+    jmp .dispatch
+.matrix_groups:
+    cmp dword [r13 + Qwen3GpuJob.op], QGPU_MATVEC_PAIR
+    jne .dispatch
+    inc rsi
+    shr rsi, 1
 .dispatch:
     mov rdi, rbx
     mov edx, 1
@@ -895,6 +1009,12 @@ bind_descriptor:
 ; rdi = sessão, esi/edx = grupos X e Y, rcx = parâmetros.
 ; Divide X com Z quando o dispositivo limita a largura da grade.
 record_job:
+    xor r9d, r9d
+    jmp record_job_impl
+; Mesma ABI, usando X e Y máximos para validar a grade indireta.
+record_job_indirect:
+    mov r9d, 1
+record_job_impl:
     push rbx
     push r12
     push r13
@@ -905,6 +1025,7 @@ record_job:
     mov r12d, esi
     mov r13d, edx
     mov r15, rcx
+    mov [rsp + 24], r9d
     cmp r13d, [rbx + VulkanMatvec.max_groups_y]
     ja .full
     mov eax, r12d
@@ -926,11 +1047,18 @@ record_job:
     mov r9, r15
     call vkCmdPushConstants wrt ..plt
     mov rdi, [rbx + VulkanTransfer.command_buffer]
+    cmp dword [rsp + 24], 0
+    jne .indirect
     mov esi, r12d
     mov edx, r13d
     mov ecx, r14d
     call vkCmdDispatch wrt ..plt
-
+    jmp .barrier
+.indirect:
+    mov rsi, [rbx + VulkanTransfer.download + VulkanTransferBuffer.handle]
+    mov rdx, [rbx + VulkanTransfer.download_capacity]
+    call vkCmdDispatchIndirect wrt ..plt
+.barrier:
     xor eax, eax
     mov [rsp], rax
     mov [rsp + 8], rax

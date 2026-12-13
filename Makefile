@@ -349,6 +349,13 @@ $(BUILD_DIR)/vulkan_wait_timeout_%.so: $(BUILD_DIR)/vulkan_wait_timeout_%.o
 	$(LD) -shared -z noexecstack -o "$@" "$<"
 
 QWEN3_TIMEOUT_MOCKS = $(addprefix $(BUILD_DIR)/, $(addsuffix .so, $(addprefix vulkan_wait_timeout_,5 6 7 8 9 10)))
+QWEN3_UPLOAD_TIMEOUT_MOCKS = $(addprefix $(BUILD_DIR)/,vulkan_wait_timeout_1.so vulkan_wait_timeout_2.so vulkan_upload_batch_timeout.so)
+
+$(BUILD_DIR)/vulkan_upload_batch_timeout.o: tests/fixtures/vulkan_wait_timeout.asm | $(BUILD_DIR)
+	$(NASM) -f elf64 -DTIMEOUT_CALL=1 -DREQUIRE_BATCHED_COPY=1 -o "$@" "$<"
+
+$(BUILD_DIR)/vulkan_upload_batch_timeout.so: $(BUILD_DIR)/vulkan_upload_batch_timeout.o
+	$(LD) -shared -z noexecstack -o "$@" "$<"
 
 $(BUILD_DIR)/vulkan_device_lost.o: tests/fixtures/vulkan_wait_timeout.asm | $(BUILD_DIR)
 	$(NASM) -f elf64 -DTIMEOUT_CALL=4 -DWAIT_ERROR=-4 -o "$@" "$<"
@@ -356,7 +363,7 @@ $(BUILD_DIR)/vulkan_device_lost.o: tests/fixtures/vulkan_wait_timeout.asm | $(BU
 $(BUILD_DIR)/vulkan_device_lost.so: $(BUILD_DIR)/vulkan_device_lost.o
 	$(LD) -shared -z noexecstack -o "$@" "$<"
 
-QWEN3_WEIGHT_MOCKS = $(addprefix $(BUILD_DIR)/vulkan_weight_,exact.so split.so packed.so workspace.so allocations.so oom.so cache.so cache_oom.so tile.so)
+QWEN3_WEIGHT_MOCKS = $(addprefix $(BUILD_DIR)/vulkan_weight_,exact.so split.so packed.so workspace.so allocations.so oom.so cache.so cache_oom.so tile.so grid.so)
 $(BUILD_DIR)/vulkan_weight_exact.o: QWEN3_WEIGHT_MOCK_FLAGS = -DSTORAGE_RANGE=6193
 $(BUILD_DIR)/vulkan_weight_split.o: QWEN3_WEIGHT_MOCK_FLAGS = -DSTORAGE_RANGE=6191
 $(BUILD_DIR)/vulkan_weight_packed.o: QWEN3_WEIGHT_MOCK_FLAGS = -DSTORAGE_RANGE=65099
@@ -366,6 +373,7 @@ $(BUILD_DIR)/vulkan_weight_oom.o: QWEN3_WEIGHT_MOCK_FLAGS = -DSTORAGE_RANGE=6191
 $(BUILD_DIR)/vulkan_weight_cache.o: QWEN3_WEIGHT_MOCK_FLAGS = -DSTORAGE_RANGE=4095
 $(BUILD_DIR)/vulkan_weight_cache_oom.o: QWEN3_WEIGHT_MOCK_FLAGS = -DSTORAGE_RANGE=1048576 -DFAIL_ALLOC=3
 $(BUILD_DIR)/vulkan_weight_tile.o: QWEN3_WEIGHT_MOCK_FLAGS = -DSTORAGE_RANGE=12900
+$(BUILD_DIR)/vulkan_weight_grid.o: QWEN3_WEIGHT_MOCK_FLAGS = -DSTORAGE_RANGE=0xffffffff -DINDIRECT_GROUPS_X=31
 
 $(QWEN3_WEIGHT_MOCKS:.so=.o): tests/fixtures/vulkan_weight_limits.asm include/vulkan_abi.inc Makefile | $(BUILD_DIR)
 	$(NASM) -f elf64 -I include/ $(QWEN3_WEIGHT_MOCK_FLAGS) -o "$@" "$<"
@@ -374,10 +382,11 @@ $(QWEN3_WEIGHT_MOCKS): %.so: %.o
 	$(LD) -shared -z noexecstack -o "$@" "$<"
 
 test-vulkan-qwen3: $(BUILD_DIR)/ramvex $(BUILD_DIR)/qwen3_session_test $(BUILD_DIR)/ramvex-vulkan \
-                  $(BUILD_DIR)/qwen3_session_vulkan_test $(QWEN3_TIMEOUT_MOCKS) $(BUILD_DIR)/vulkan_device_lost.so $(QWEN3_WEIGHT_MOCKS)
+                  $(BUILD_DIR)/qwen3_session_vulkan_test $(QWEN3_TIMEOUT_MOCKS) $(BUILD_DIR)/vulkan_device_lost.so $(QWEN3_WEIGHT_MOCKS) $(QWEN3_UPLOAD_TIMEOUT_MOCKS)
 	$(PYTHON3) tests/check_qwen3.py "$<" "$(BUILD_DIR)/qwen3_session_test" --vulkan "$(BUILD_DIR)/ramvex-vulkan" \
 	    "$(BUILD_DIR)/qwen3_session_vulkan_test" $(QWEN3_TIMEOUT_MOCKS) "$(BUILD_DIR)/vulkan_device_lost.so" \
-	    --weight-mocks $(QWEN3_WEIGHT_MOCKS)
+	    --weight-mocks $(QWEN3_WEIGHT_MOCKS) \
+	    --upload-timeout "$(BUILD_DIR)/vulkan_wait_timeout_1.so" "$(BUILD_DIR)/vulkan_upload_batch_timeout.so"
 
 test-vulkan: $(BUILD_DIR)/vulkan_transfer_test $(BUILD_DIR)/vulkan_memory_type_test
 	"$(BUILD_DIR)/vulkan_memory_type_test"
@@ -411,6 +420,7 @@ clean:
 	    "$(BUILD_DIR)/cpu_row_pool_test.o" "$(BUILD_DIR)/cpu_row_pool_test" \
 	    "$(BUILD_DIR)/qwen3_session_vulkan_test.o" "$(BUILD_DIR)/qwen3_session_vulkan_test" \
 	    $(QWEN3_TIMEOUT_MOCKS) $(QWEN3_TIMEOUT_MOCKS:.so=.o) \
+	    $(QWEN3_UPLOAD_TIMEOUT_MOCKS) $(QWEN3_UPLOAD_TIMEOUT_MOCKS:.so=.o) \
 	    $(QWEN3_WEIGHT_MOCKS) $(QWEN3_WEIGHT_MOCKS:.so=.o) \
 	    "$(BUILD_DIR)/vulkan_device_lost.o" "$(BUILD_DIR)/vulkan_device_lost.so" \
 	    "$(BUILD_DIR)/qwen3_cli.o" "$(BUILD_DIR)/qwen3_vulkan_cli.o" $(QWEN3_VULKAN_OBJECTS) "$(BUILD_DIR)/qwen3_full.spv" \
